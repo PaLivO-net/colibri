@@ -142,6 +142,9 @@ typedef struct {
      * qt_issue and qt_take. Sharing x/y there overwrote the group's input and
      * output mid-flight (silent, output-only corruption, no CUDA error). */
     float *dx, *dy; size_t dx_cap, dy_cap;
+    float *kolibri_q, *kolibri_k, *kolibri_v, *kolibri_out;
+    int *kolibri_counts;
+    size_t kolibri_q_cap, kolibri_k_cap, kolibri_v_cap, kolibri_out_cap, kolibri_counts_cap;
     uint8_t *qx; float *qscale;
     size_t qx_cap, qscale_cap;
     uint8_t *qx_slot[2]; float *qscale_slot[2];
@@ -2041,6 +2044,11 @@ extern "C" void coli_cuda_shutdown(void) {
         if (ctx->y) cudaFree(ctx->y);
         if (ctx->dx) cudaFree(ctx->dx);
         if (ctx->dy) cudaFree(ctx->dy);
+        if (ctx->kolibri_q) cudaFree(ctx->kolibri_q);
+        if (ctx->kolibri_k) cudaFree(ctx->kolibri_k);
+        if (ctx->kolibri_v) cudaFree(ctx->kolibri_v);
+        if (ctx->kolibri_out) cudaFree(ctx->kolibri_out);
+        if (ctx->kolibri_counts) cudaFree(ctx->kolibri_counts);
         if (ctx->gate) cudaFree(ctx->gate);
         if (ctx->up) cudaFree(ctx->up);
         if (ctx->qx) cudaFree(ctx->qx);
@@ -2078,6 +2086,10 @@ extern "C" void coli_cuda_shutdown(void) {
         ctx->mxfp4_expert_weights_cap = ctx->mxfp4_expert_scales_cap = 0;
         ctx->x = ctx->y = ctx->gate = ctx->up = nullptr;
         ctx->dx = ctx->dy = nullptr; ctx->dx_cap = ctx->dy_cap = 0;
+        ctx->kolibri_q = ctx->kolibri_k = ctx->kolibri_v = ctx->kolibri_out = nullptr;
+        ctx->kolibri_counts = nullptr;
+        ctx->kolibri_q_cap = ctx->kolibri_k_cap = ctx->kolibri_v_cap = 0;
+        ctx->kolibri_out_cap = ctx->kolibri_counts_cap = 0;
         ctx->qx=nullptr; ctx->qscale=nullptr;
         ctx->aq=ctx->al=ctx->ar=ctx->ac=nullptr;
         ctx->host_x=ctx->host_y=ctx->host_kv=nullptr;ctx->stream=nullptr;
@@ -2762,6 +2774,93 @@ extern "C" int coli_cuda_vision_attention(int device, float *out, const float *q
     }
     if (!cuda_ok(cudaGetLastError(), "vision attention launch") ||
         !cuda_ok(cudaMemcpy(out, ctx->dy, yb, cudaMemcpyDeviceToHost), "vision attention download")) return 0;
+    return 1;
+}
+
+/* One block per query head and row. The host packs only the selected KV rows,
+ * so this kernel performs the sparse softmax without reading the full cache. */
+__global__ static void kolibri_sparse_attn_k(const float *__restrict__ q,
+        const float *__restrict__ k, const float *__restrict__ v,
+        const int *__restrict__ counts, float *__restrict__ out,
+        int S, int H, int KVH, int D, int max_positions, float scale) {
+    __shared__ float reduce[256];
+    __shared__ float max_score, sum_exp, old_scale, weight;
+    const int s = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+    if (s >= S || h >= H) return;
+    const int kvh = h / (H / KVH);
+    const float *qr = q + ((size_t)s * H + h) * D;
+    float acc = 0.0f;
+    if (d == 0) { max_score = -INFINITY; sum_exp = 0.0f; }
+    __syncthreads();
+    const int count = counts[s];
+    for (int j = 0; j < count && j < max_positions; ++j) {
+        const size_t base = (((size_t)s * max_positions + j) * KVH + kvh) * D;
+        reduce[d] = d < D ? qr[d] * k[base + d] : 0.0f;
+        __syncthreads();
+        for (int stride = 128; stride > 0; stride >>= 1) {
+            if (d < stride) reduce[d] += reduce[d + stride];
+            __syncthreads();
+        }
+        if (d == 0) {
+            const float score = reduce[0] * scale;
+            if (score > max_score) {
+                old_scale = isinf(max_score) ? 0.0f : expf(max_score - score);
+                weight = 1.0f;
+                sum_exp = sum_exp * old_scale + 1.0f;
+                max_score = score;
+            } else {
+                old_scale = 1.0f;
+                weight = expf(score - max_score);
+                sum_exp += weight;
+            }
+        }
+        __syncthreads();
+        if (d < D) acc = acc * old_scale + weight * v[base + d];
+        __syncthreads();
+    }
+    if (d < D) out[((size_t)s * H + h) * D + d] = sum_exp > 0.0f ? acc / sum_exp : 0.0f;
+}
+
+extern "C" int coli_cuda_kolibri_attention(int device, float *out, const float *q,
+        const float *k, const float *v, const int32_t *counts,
+        int S, int H, int KVH, int D, int max_positions, float scale) {
+    if (fault_injected() || !out || !q || !k || !v || !counts ||
+        S < 1 || H < 1 || KVH < 1 || H % KVH || D < 1 || D > 256 ||
+        D % 16 || max_positions < 1) return 0;
+    DeviceContext *ctx = find_ctx(device);
+    if (!select_ctx(ctx)) return 0;
+
+    size_t qn = (size_t)S;
+    if (qn > SIZE_MAX / (size_t)H) return 0;
+    qn *= (size_t)H;
+    if (qn > SIZE_MAX / (size_t)D / sizeof(float)) return 0;
+    qn *= (size_t)D;
+    size_t kn = (size_t)S;
+    if (kn > SIZE_MAX / (size_t)max_positions) return 0;
+    kn *= (size_t)max_positions;
+    if (kn > SIZE_MAX / (size_t)KVH) return 0;
+    kn *= (size_t)KVH;
+    if (kn > SIZE_MAX / (size_t)D / sizeof(float)) return 0;
+    kn *= (size_t)D;
+    const size_t cn = (size_t)S;
+    void *counts_dev = ctx->kolibri_counts;
+    if (!reserve(&ctx->kolibri_q, &ctx->kolibri_q_cap, qn * sizeof(float)) ||
+        !reserve(&ctx->kolibri_k, &ctx->kolibri_k_cap, kn * sizeof(float)) ||
+        !reserve(&ctx->kolibri_v, &ctx->kolibri_v_cap, kn * sizeof(float)) ||
+        !reserve(&ctx->kolibri_out, &ctx->kolibri_out_cap, qn * sizeof(float)) ||
+        !reserve_bytes(&counts_dev, &ctx->kolibri_counts_cap, cn * sizeof(int))) return 0;
+    ctx->kolibri_counts = (int *)counts_dev;
+    for (int s = 0; s < S; ++s) if (counts[s] < 0 || counts[s] > max_positions) return 0;
+    if (!cuda_ok(cudaMemcpy(ctx->kolibri_q, q, qn * sizeof(float), cudaMemcpyHostToDevice), "Kolibri query upload") ||
+        !cuda_ok(cudaMemcpy(ctx->kolibri_k, k, kn * sizeof(float), cudaMemcpyHostToDevice), "Kolibri key upload") ||
+        !cuda_ok(cudaMemcpy(ctx->kolibri_v, v, kn * sizeof(float), cudaMemcpyHostToDevice), "Kolibri value upload") ||
+        !cuda_ok(cudaMemcpy(ctx->kolibri_counts, counts, cn * sizeof(int), cudaMemcpyHostToDevice), "Kolibri counts upload")) return 0;
+    const dim3 grid((unsigned)S, (unsigned)H);
+    coli_launch(kolibri_sparse_attn_k, grid, 256, 0, 0,
+                ctx->kolibri_q, ctx->kolibri_k, ctx->kolibri_v, ctx->kolibri_counts,
+                ctx->kolibri_out, S, H, KVH, D, max_positions, scale);
+    if (!cuda_ok(cudaGetLastError(), "Kolibri sparse attention launch") ||
+        !cuda_ok(cudaMemcpy(out, ctx->kolibri_out, qn * sizeof(float), cudaMemcpyDeviceToHost), "Kolibri context download")) return 0;
     return 1;
 }
 

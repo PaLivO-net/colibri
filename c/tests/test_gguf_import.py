@@ -1999,6 +1999,48 @@ class OlmoeConfig(unittest.TestCase):
             gi.olmoe_config({k: v for k, v in self.META.items() if k != "olmoe.expert_count"}, tensors)
 
 
+class Kolibri1Config(unittest.TestCase):
+    META = {
+        "kolibri1.block_count": 4, "kolibri1.context_length": 8192,
+        "kolibri1.embedding_length": 256, "kolibri1.feed_forward_length": 256,
+        "kolibri1.attention.head_count": 4, "kolibri1.attention.head_count_kv": 2,
+        "kolibri1.attention.key_length": 64, "kolibri1.attention.sliding_window": 128,
+        "kolibri1.attention.sliding_window_pattern": [True, False, True, False],
+        "kolibri1.attention.indexer.top_k": 8,
+        "kolibri1.attention.indexer.candidate_block_size": 16,
+        "kolibri1.attention.indexer.candidate_top_k_blocks": 32,
+        "kolibri1.attention.indexer.types": [False, True, False, False],
+        "kolibri1.attention.kv_source_map": [0, 1, 2, 1],
+        "kolibri1.expert_count": 8, "kolibri1.expert_used_count": 2,
+        "kolibri1.expert_feed_forward_length": 128,
+        "kolibri1.expert_shared_count": 1,
+        "kolibri1.expert_shared_feed_forward_length": 32,
+        "kolibri1.expert_weights_norm": True,
+        "kolibri1.expert_gating_func": 2,
+        "kolibri1.leading_dense_block_count": 1,
+        "tokenizer.ggml.eos_token_id": 2,
+    }
+
+    def test_imports_sparse_attention_and_kv_sharing_contract(self):
+        import tools.gguf_import as gi
+        tensors = {"token_embd.weight": {"dims": [256, 300]}, "output.weight": {"dims": [256, 300]}}
+        cfg, layers = gi.kolibri1_config(self.META, tensors)
+        self.assertEqual((layers, cfg["model_type"], cfg["vocab_size"]), (4, "kolibri1", 300))
+        self.assertEqual(cfg["kv_source_map"], [0, 1, 2, 1])
+        self.assertEqual(cfg["indexer_types"], [False, True, False, False])
+        self.assertEqual((cfg["indexer_top_k"], cfg["indexer_candidate_block_size"],
+                          cfg["indexer_candidate_top_k_blocks"]), (8, 16, 32))
+        self.assertEqual((cfg["num_dense_layers"], cfg["dense_intermediate_size"]), (1, 256))
+        self.assertTrue(cfg["kv_cache_qat"])
+
+    def test_refuses_shared_kv_from_a_non_source_layer(self):
+        import tools.gguf_import as gi
+        tensors = {"token_embd.weight": {"dims": [256, 300]}}
+        bad = {**self.META, "kolibri1.attention.kv_source_map": [0, 1, 2, 2]}
+        with self.assertRaises(SystemExit):
+            gi.kolibri1_config(bad, tensors)
+
+
 class Qwen4ExpLayers(unittest.TestCase):
     """Which layers attend, from either way a qwen4exp GGUF says it: unsloth's Qwen3.8-Flash-Next
     files give full_attention_interval (no attention.recurrent_layers), newer llama.cpp

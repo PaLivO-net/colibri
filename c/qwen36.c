@@ -77,6 +77,7 @@ static int qwen36_max_ctx(void) {
 #include "st.h"
 #include "omp_tune.h"
 #include "kv_prefix.h"
+#include "kolibri1.h"
 #include "spec_draft.h" /* prompt-lookup drafts and the gate that decides when they pay (COLI_LOOKUP=1) */
 #include "pin_pool.h"   /* riuso del prefisso tra turni (shared) */
 #include "decode_batch.h" /* ColiSubmit + coli_submit_ext: le chiavi key=value di SUBMIT */
@@ -1153,8 +1154,11 @@ typedef struct {
      * layers that see `window` rows (their own included), layers without RoPE, and dense
      * layers (one SwiGLU MLP of dense_inter, no router) in a model with experts. All zero
      * for the Qwen checkpoints. */
-    int router_sigmoid, attn_sinks, window, dense_inter;
+    int router_sigmoid, attn_sinks, window, dense_inter, kolibri;
+    int indexer_topk, indexer_block_size, indexer_candidate_blocks;
     uint8_t *win_layer, *nope_layer, *dense_layer;   /* [n_layers], NULL when none */
+    uint8_t *indexer_layer;
+    int *kv_source;
     /* Muse Spark (muse-spark GGUF, tools/make_muse_tiny.py): Flint's window and layers
      * without RoPE, plus an RMSNorm without a weight on the embedding, on every attention
      * head's output (times sigmoid(attn_gate(x)) then) and on the attention branch
@@ -1236,7 +1240,7 @@ static void qw_free(QW *w) {
 
 /* ---------- per-layer dense weights ---------- */
 typedef struct {
-    float *in_ln, *post_ln, *qn, *kn, *gate_bias;
+    float *in_ln, *post_ln, *attn_post_ln, *ffn_post_ln, *qn, *kn, *gate_bias;
     QW q, k, v, o, gate;
     QW sh_g, sh_u, sh_d; float *sh_gate;   /* shared expert (dense, int8-during-load) + shared_expert_gate */
     int sh_I;                              /* its width: shared_inter, or dense_inter on a Flint dense layer */
@@ -1411,6 +1415,13 @@ typedef struct {
      * mux_rows[s].pos of mux_rows[s].seq, so the attention and DeltaNet read and
      * write that conversation's state; NULL in every other forward. */
     const Q36Row *mux_rows;
+    int32_t *kolibri_pool_pos;
+    size_t *kolibri_pool_count;
+    uint8_t *kolibri_pool_ready;
+    size_t kolibri_pool_stride;
+    const int32_t *kolibri_sparse_pos;
+    const size_t *kolibri_sparse_count;
+    size_t kolibri_sparse_stride;
 #ifdef QWEN36_METAL_GRAPH
     int metal_graph;                /* the forward runs as the Metal graph */
     struct Qwen36Graph *graph;
@@ -1453,7 +1464,11 @@ static int q36_ring_for(const Cfg *c, int max_t) {
     int R = c->window + q36_ring_spare();
     return R < max_t ? R : 0;
 }
+static inline int q36_kv_source(const Cfg *c, int layer) {
+    return c->kv_source ? c->kv_source[layer] : layer;
+}
 static inline int q36_kv_rows(const Model *m, int layer) {
+    layer = q36_kv_source(&m->c, layer);
     return m->kv_ring && m->c.win_layer && m->c.win_layer[layer] ? m->kv_ring : m->max_t;
 }
 /* the first attention layer that keeps a ring, -1 when none does */
@@ -1698,6 +1713,9 @@ static inline void *q36_kv_ptr(void *base, int64_t idx) { return (char *)base + 
 static inline void q36_kv_put(void *base, int64_t idx, const float *src, int64_t n) {
     if (q36_kv16()) kv16_pack((uint16_t *)base + idx, src, n);
     else memcpy((float *)base + idx, src, (size_t)n * sizeof(float));
+}
+static inline float q36_kv_read(const void *base, int64_t idx) {
+    return q36_kv16() ? kv16_to(((const uint16_t *)base)[idx]) : ((const float *)base)[idx];
 }
 static inline float q36_kv_dot(const float *q, const void *base, int64_t idx, int n) {
     return q36_kv16() ? kv16_dot_lanes(q, (const uint16_t *)base + idx, n) : dot_f32_lanes(q, (const float *)base + idx, n);
@@ -3139,6 +3157,8 @@ static const char *gg_name(const char *hf, char *out, size_t cap) {
     static const struct { const char *hf, *gg; } lay[] = {
         { "input_layernorm.weight", "attn_norm.weight" },
         { "post_attention_layernorm.weight", "post_attention_norm.weight" },
+        { "attn_post_norm.weight", "attn_post_norm.weight" },
+        { "ffn_post_norm.weight", "ffn_post_norm.weight" },
         { "mlp.gate.weight", "ffn_gate_inp.weight" },
         { "mlp.gate.e_score_correction_bias", "exp_probs_b.bias" },
         { "self_attn.q_norm.weight", "attn_q_norm.weight" },
@@ -3406,8 +3426,10 @@ static int qwen_dense_list(const Cfg *c, QwenDenseList *l) {
         }
         if (c->is_attn[i]) {
             QDL_ADD(c->hidden, qr, "model.layers.%d.self_attn.q_proj.weight", i);
-            QDL_ADD(c->hidden, kr, "model.layers.%d.self_attn.k_proj.weight", i);
-            QDL_ADD(c->hidden, vr, "model.layers.%d.self_attn.v_proj.weight", i);
+            if (q36_kv_source(c, i) == i) {
+                QDL_ADD(c->hidden, kr, "model.layers.%d.self_attn.k_proj.weight", i);
+                QDL_ADD(c->hidden, vr, "model.layers.%d.self_attn.v_proj.weight", i);
+            }
             QDL_ADD(c->o_in, c->hidden, "model.layers.%d.self_attn.o_proj.weight", i);
             if (c->lfm3) QDL_ADD(c->hidden, c->q_heads, "model.layers.%d.self_attn.gate_proj.weight", i);
         } else if (c->lfm3) {   /* LFM3's short conv */
@@ -4271,20 +4293,22 @@ static void gguf_load_cfg(Cfg *c) {
      * layer of the Cfg comment */
     /* lfm3: LFM3 (LiquidAI/LFM3-VL), dense, short convolutions and attention (the Cfg comment) */
     const int lfm3 = arch && !strcmp(arch, "lfm3");
+    const int kolibri = arch && !strcmp(arch, "kolibri1");
     const int dense = arch && (!strcmp(arch, "qwen35") || !strcmp(arch, "qwen3") || lfm3);
     const int flint = arch && !strcmp(arch, "flint");
     const int muse = arch && !strcmp(arch, "muse-spark");
-    const int plain = arch && (!strcmp(arch, "qwen3moe") || !strcmp(arch, "qwen3") || flint || muse);
+    const int plain = arch && (!strcmp(arch, "qwen3moe") || !strcmp(arch, "qwen3") || flint || muse || kolibri);
     if (!arch || (strcmp(arch, "qwen35moe") && !dense && !plain)) {
         fprintf(stderr, "GGUF architecture '%s' is not one of qwen35moe (Qwen3.5 / 3.6 MoE), qwen35 (their dense models), "
-                        "qwen3moe (Qwen3 MoE), qwen3 (dense Qwen3), flint, muse-spark or lfm3: this engine cannot run it\n", arch ? arch : "?"); exit(1);
+                        "qwen3moe (Qwen3 MoE), qwen3 (dense Qwen3), flint, muse-spark, lfm3 or kolibri1: this engine cannot run it\n", arch ? arch : "?"); exit(1);
     }
-    g_gguf_plain = plain || lfm3;
+    g_gguf_plain = plain || lfm3 || kolibri;
     char key[128];
     #define GK(k) (snprintf(key, sizeof key, "%s.%s", arch, k), key)
     memset(c, 0, sizeof *c);
     int n_mtp = (int)gguf_get_int(g, GK("nextn_predict_layers"), 0);
     c->n_layers = (int)gguf_get_int(g, GK("block_count"), 0) - n_mtp;
+    c->kolibri = kolibri;
     g_gg_mtp_layer = n_mtp > 0 || g_gg_mtp_open ? c->n_layers : -1;   /* the head (Q36_MTP=1) reads blk.<n_layers>, here or in its own file */
     c->hidden   = (int)gguf_get_int(g, GK("embedding_length"), 0);
     c->q_heads  = (int)gguf_get_int(g, GK("attention.head_count"), 0);
@@ -4433,6 +4457,83 @@ static void gguf_load_cfg(Cfg *c) {
                         "sigmoid routing, %s\n", nwin, c->window, nnope, flint_lead, c->dense_inter,
                 c->attn_sinks ? "a sink per head" : "no sinks");
     }
+    #define GK(k) (snprintf(key, sizeof key, "%s.%s", arch, k), key)
+    if (kolibri) {
+        CFG_NEED(gguf_get_int(g, GK("expert_gating_func"), -1) == 2,
+                 "GGUF kolibri1.expert_gating_func: only sigmoid (2) is supported");
+        CFG_NEED(gguf_get_int(g, GK("expert_shared_count"), 0) == 1,
+                 "GGUF kolibri1.expert_shared_count: exactly one shared expert is required");
+        c->router_sigmoid = 1;
+        c->has_bias = 1;
+        c->norm_topk = gguf_get_int(g, GK("expert_weights_norm"), 1) != 0;
+        c->window = (int)gguf_get_int(g, GK("attention.sliding_window"), 0);
+        const int dense_layers = (int)gguf_get_int(g, GK("leading_dense_block_count"), 0);
+        c->dense_inter = (int)gguf_get_int(g, GK("feed_forward_length"), 0);
+        c->indexer_topk = (int)gguf_get_int(g, GK("attention.indexer.top_k"), 0);
+        c->indexer_block_size = (int)gguf_get_int(g, GK("attention.indexer.candidate_block_size"), 0);
+        c->indexer_candidate_blocks = (int)gguf_get_int(g, GK("attention.indexer.candidate_top_k_blocks"), 0);
+        CFG_NEED(c->window > 0 && dense_layers >= 0 && dense_layers < c->n_layers &&
+                 (!dense_layers || c->dense_inter > 0),
+                 "GGUF kolibri1: invalid sliding window or dense-prefix configuration");
+        if (dense_layers) {
+            c->dense_layer = calloc((size_t)c->n_layers, 1);
+            if (!c->dense_layer) { fprintf(stderr, "OOM kolibri dense-prefix layers\n"); exit(1); }
+            for (int i = 0; i < dense_layers; i++) c->dense_layer[i] = 1;
+        }
+        c->win_layer = calloc((size_t)c->n_layers, 1);
+        c->nope_layer = calloc((size_t)c->n_layers, 1);
+        c->kv_source = malloc((size_t)c->n_layers * sizeof(*c->kv_source));
+        if (!c->win_layer || !c->nope_layer || !c->kv_source) {
+            fprintf(stderr, "OOM kolibri layer metadata\n"); exit(1);
+        }
+        const gguf_kv *swa = gguf_get(g, GK("attention.sliding_window_pattern"));
+        const gguf_kv *indexers = gguf_get(g, GK("attention.indexer.types"));
+        const gguf_kv *sources = gguf_get(g, GK("attention.kv_source_map"));
+        CFG_NEED(swa && swa->type == GGUF_T_ARRAY && swa->atype == GGUF_T_BOOL && swa->arr &&
+                 swa->n == (uint64_t)c->n_layers,
+                 "GGUF kolibri1.attention.sliding_window_pattern: expected a bool per layer");
+        CFG_NEED(c->indexer_topk > 0 && c->indexer_block_size > 0 &&
+                 c->indexer_candidate_blocks > 0 &&
+                 (uint64_t)c->indexer_block_size * (uint64_t)c->indexer_candidate_blocks <= INT_MAX,
+                 "GGUF kolibri1: invalid sparse-indexer top-k or candidate-pool dimensions");
+        CFG_NEED(indexers && indexers->type == GGUF_T_ARRAY && indexers->atype == GGUF_T_BOOL &&
+                 indexers->arr && indexers->n == (uint64_t)c->n_layers,
+                 "GGUF kolibri1.attention.indexer.types: expected a bool per layer");
+        c->indexer_layer = calloc((size_t)c->n_layers, 1);
+        if (!c->indexer_layer) { fprintf(stderr, "OOM kolibri indexer metadata\n"); exit(1); }
+        CFG_NEED(sources && sources->type == GGUF_T_ARRAY && sources->arr &&
+                 sources->n == (uint64_t)c->n_layers,
+                 "GGUF kolibri1.attention.kv_source_map: expected one source per layer");
+        int nwin = 0, nindex = 0;
+        for (int i = 0; i < c->n_layers; i++) {
+            c->win_layer[i] = ((const uint8_t *)swa->arr)[i] != 0;
+            c->nope_layer[i] = !c->win_layer[i];
+            c->kv_source[i] = sources ? (int)q36_kv_arr_int(sources, (uint64_t)i) : i;
+            if (c->indexer_layer) {
+                c->indexer_layer[i] = ((const uint8_t *)indexers->arr)[i] != 0;
+                nindex += c->indexer_layer[i] != 0;
+            }
+            nwin += c->win_layer[i] != 0;
+            CFG_NEED(c->kv_source[i] >= 0 && c->kv_source[i] <= i,
+                     "GGUF kolibri1 layer %d: invalid KV source %d", i, c->kv_source[i]);
+            CFG_NEED(!c->win_layer[i] || c->kv_source[i] == i,
+                     "GGUF kolibri1 layer %d: sliding layers cannot share K/V", i);
+            CFG_NEED(c->kv_source[i] == i ||
+                     (c->is_attn[c->kv_source[i]] && !c->win_layer[c->kv_source[i]] &&
+                      c->kv_source[c->kv_source[i]] == c->kv_source[i]),
+                     "GGUF kolibri1 layer %d: KV source %d must be an owning full-attention layer",
+                     i, c->kv_source[i]);
+            CFG_NEED(!c->win_layer[i] || !c->indexer_layer || !c->indexer_layer[i],
+                     "GGUF kolibri1 layer %d: sliding layers cannot be indexers", i);
+        }
+        CFG_NEED(nindex > 0, "GGUF kolibri1: sparse attention has no indexer layer");
+        CFG_NEED(c->q_heads > 0 && c->kv_heads > 0 && c->q_heads % c->kv_heads == 0 &&
+                 c->head_dim > 0 && c->head_dim % 16 == 0 && c->v_head_dim == c->head_dim,
+                 "GGUF kolibri1: unsupported attention head geometry");
+        fprintf(stderr, "[gguf] kolibri1: %d sliding layers (window %d), %d dense-prefix layers; "
+                        "shared KV and sparse attention metadata validated\n", nwin, c->window, dense_layers);
+    }
+    #undef GK
     if (muse) {
         /* the sliding layers take RoPE, the full-attention ones none (layer_rope_theta 0 on
          * every full layer of the release; the GGUF keeps only the window's pattern) */
@@ -4792,7 +4893,8 @@ static int qwen_graph_eligible(Model *m) {
     const Cfg *c = &m->c;
     const char *qpack = getenv("QWEN36_QPACK"), *why = NULL;
     char text[200], gguf[300];
-    if (!g_gguf && (!dense_i8_on() || dense_bits() != 8))
+    if (c->kolibri) why = "Kolibri sparse attention is not implemented in the Metal graph";
+    else if (!g_gguf && (!dense_i8_on() || dense_bits() != 8))
         why = "the dense weights are not INT8 (COLI_DENSE_I8=0 or COLI_DENSE_BITS)";
     else if (!g_gguf && getenv("COLI_KEEP_F32")) why = "COLI_KEEP_F32 keeps the f32 dense weights";
     else if (qpack && *qpack) why = "a qpack container (QWEN36_QPACK)";
@@ -4966,6 +5068,12 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
         #define LD(field, suffix, want) snprintf(nm,sizeof(nm),"model.layers.%d." suffix,ai); l->field = load_norm_n(m,nm,(want))
         LD(in_ln,  "input_layernorm.weight", c->hidden);
         LD(post_ln,"post_attention_layernorm.weight", c->hidden);
+        if (c->kolibri) {
+            snprintf(nm, sizeof(nm), "model.layers.%d.attn_post_norm.weight", ai);
+            l->attn_post_ln = load_norm_n(m, nm, c->hidden);
+            snprintf(nm, sizeof(nm), "model.layers.%d.ffn_post_norm.weight", ai);
+            l->ffn_post_ln = load_norm_n(m, nm, c->hidden);
+        }
         #undef LD
         const int dense_l = c->dense_layer && c->dense_layer[i];   /* Flint: one MLP, no router */
         if (c->n_experts && !dense_l) {
@@ -4978,7 +5086,7 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
             snprintf(nm,sizeof(nm),"model.layers.%d.self_attn.q_norm.weight", ai);
             l->qn = dense_has(m, nm) ? load_norm_n(m, nm, c->head_dim) : NULL;
             snprintf(nm,sizeof(nm),"model.layers.%d.self_attn.k_norm.weight", ai);
-            l->kn = dense_has(m, nm) ? load_norm_n(m, nm, c->head_dim) : NULL;
+            l->kn = q36_kv_source(c, i) == i && dense_has(m, nm) ? load_norm_n(m, nm, c->head_dim) : NULL;
         } else { l->qn = NULL; l->kn = NULL; }
         /* router correction bias (optional) */
         snprintf(nm,sizeof(nm),"model.layers.%d.mlp.gate.e_score_correction_bias", ai);
@@ -5035,10 +5143,14 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
             /* Gated Attention (full_attention) layer, dense projections int8-during-load */
             snprintf(nm,sizeof(nm),"model.layers.%d.self_attn.q_proj.weight", ai);
             load_tq_noted(m, nm, c->hidden, q_out, quantize_dense, "attn", &l->q); QCOUNT(l->q);
-            snprintf(nm,sizeof(nm),"model.layers.%d.self_attn.k_proj.weight", ai);
-            load_tq_noted(m, nm, c->hidden, kv_out, quantize_dense, "attn", &l->k); QCOUNT(l->k);
-            snprintf(nm,sizeof(nm),"model.layers.%d.self_attn.v_proj.weight", ai);
-            load_tq_noted(m, nm, c->hidden, kv_out, quantize_dense, "attn", &l->v); QCOUNT(l->v);
+            if (q36_kv_source(c, i) == i) {
+                snprintf(nm,sizeof(nm),"model.layers.%d.self_attn.k_proj.weight", ai);
+                load_tq_noted(m, nm, c->hidden, kv_out, quantize_dense, "attn", &l->k); QCOUNT(l->k);
+                snprintf(nm,sizeof(nm),"model.layers.%d.self_attn.v_proj.weight", ai);
+                load_tq_noted(m, nm, c->hidden, kv_out, quantize_dense, "attn", &l->v); QCOUNT(l->v);
+            } else {
+                l->k = l->v = (QW){0};
+            }
             snprintf(nm,sizeof(nm),"model.layers.%d.self_attn.o_proj.weight", ai);
             load_tq_noted(m, nm, c->o_in, c->hidden, quantize_dense, "attn", &l->o); QCOUNT(l->o);
             l->dn_qkv=l->dn_z=(QW){0}; l->dn_b=l->dn_a=l->dn_conv=NULL;
@@ -6506,6 +6618,16 @@ static inline void mrope_at(const Model *m, int p, int pos3[3]) {
     } else pos3[0] = pos3[1] = pos3[2] = p + m->rope_delta;
 }
 
+static inline int kolibri1_sparse_has(const int32_t *positions, size_t count, int pos) {
+    size_t lo = 0, hi = count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (positions[mid] < pos) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < count && positions[lo] == pos;
+}
+
 /* Grouped GQA attention core: share each K/V row read and float16 conversion
  * across a group of gq query heads that map to the same KV head. Every head
  * runs the exact same lane dot-products, softmax, and FMA axpy order as the
@@ -6537,14 +6659,23 @@ static inline void attention_task(const Model *m, const Layer *l, int layer,
     const float *qbase = query + ((int64_t)s*H + h0)*hd;
     float *cbase = ctx + ((int64_t)s*H + h0)*hd;
     const int64_t ss = sc_stride;
+    const int32_t *sparse_row = m->kolibri_sparse_pos
+        ? m->kolibri_sparse_pos + (size_t)s * m->kolibri_sparse_stride : NULL;
+    const size_t sparse_count = m->kolibri_sparse_count ? m->kolibri_sparse_count[s] : 0;
+    if (sparse_row)
+        for (int g = 0; g < gq; g++)
+            for (int j = 0; j < len; j++) sc[(int64_t)g * ss + j] = -INFINITY;
 
     /* 1. QK scores: cache rows [t0, tc) then scratch rows [tc, qpos] */
     if (kv16) {
         if (gq == 1) {
-            for (int t = t0; t < tc; t++)
+            for (int t = t0; t < tc; t++) {
+                if (sparse_row && !kolibri1_sparse_has(sparse_row, sparse_count, t)) continue;
                 sc[t - t0] = kv16_dot_lanes(qbase, (const uint16_t *)Kl + q36_kv_at(m, layer, kvh, t), kvd) * scale;
+            }
         } else {
             for (int t = t0; t < tc; t++) {
+                if (sparse_row && !kolibri1_sparse_has(sparse_row, sparse_count, t)) continue;
                 const int j = t - t0;
                 const uint16_t *krow16 = (const uint16_t *)Kl + q36_kv_at(m, layer, kvh, t);
                 int g = 0;
@@ -6565,6 +6696,7 @@ static inline void attention_task(const Model *m, const Layer *l, int layer,
         }
     } else {
         for (int t = t0; t < tc; t++) {
+            if (sparse_row && !kolibri1_sparse_has(sparse_row, sparse_count, t)) continue;
             const int j = t - t0;
             const float *krow = (const float *)Kl + q36_kv_at(m, layer, kvh, t);
             int g = 0;
@@ -6578,6 +6710,7 @@ static inline void attention_task(const Model *m, const Layer *l, int layer,
         }
     }
     for (int t = tc; t <= qpos; t++) {
+        if (sparse_row && !kolibri1_sparse_has(sparse_row, sparse_count, t)) continue;
         const int j = t - t0;
         const float *krow = Kb + (int64_t)(t - sp0)*KV*kvd;
         int g = 0;
@@ -6608,10 +6741,13 @@ static inline void attention_task(const Model *m, const Layer *l, int layer,
     /* 3. PV accumulation: cache rows [t0, tc) then scratch rows [tc, qpos] */
     if (kv16) {
         if (gq == 1) {
-            for (int t = t0; t < tc; t++)
+            for (int t = t0; t < tc; t++) {
+                if (sparse_row && !kolibri1_sparse_has(sparse_row, sparse_count, t)) continue;
                 kv16_axpy(cbase, sc[t - t0], (const uint16_t *)Vl + q36_kv_at(m, layer, kvh, t), kvd);
+            }
         } else {
             for (int t = t0; t < tc; t++) {
+                if (sparse_row && !kolibri1_sparse_has(sparse_row, sparse_count, t)) continue;
                 const int j = t - t0;
                 const uint16_t *vrow16 = (const uint16_t *)Vl + q36_kv_at(m, layer, kvh, t);
                 int g = 0;
@@ -6628,6 +6764,7 @@ static inline void attention_task(const Model *m, const Layer *l, int layer,
         }
     } else {
         for (int t = t0; t < tc; t++) {
+            if (sparse_row && !kolibri1_sparse_has(sparse_row, sparse_count, t)) continue;
             const int j = t - t0;
             const float *vrow = (const float *)Vl + q36_kv_at(m, layer, kvh, t);
             for (int g = 0; g < gq; g++) {
@@ -6638,6 +6775,7 @@ static inline void attention_task(const Model *m, const Layer *l, int layer,
         }
     }
     for (int t = tc; t <= qpos; t++) {
+        if (sparse_row && !kolibri1_sparse_has(sparse_row, sparse_count, t)) continue;
         const int j = t - t0;
         const float *vrow = Vb + (int64_t)(t - sp0)*KV*kvd;
         for (int g = 0; g < gq; g++) {
@@ -6722,6 +6860,178 @@ static void attention_scores_ctx(Model *m, Layer *l, int layer,
     }
 }
 
+static int32_t *kolibri1_sparse_positions(Model *m, int layer, const float *query,
+                                          int S, int pos_base) {
+    Cfg *c = &m->c;
+    const size_t rows = (size_t)(m->kv_cap > 0 ? m->kv_cap : m->max_t);
+    const size_t block_size = (size_t)c->indexer_block_size;
+    const size_t block_limit = block_size * (size_t)c->indexer_candidate_blocks;
+    const size_t block_slots = (rows + block_size - 1) / block_size;
+    const int H = c->q_heads, KV = c->kv_heads, hd = c->head_dim;
+    const int route_heads = H / KV;
+    const int source = q36_kv_source(c, layer);
+    const size_t pool_stride = m->kolibri_pool_stride;
+    const size_t route_cap = c->indexer_topk < (int)block_limit
+        ? (size_t)c->indexer_topk : block_limit;
+    const size_t list_stride = route_cap + 8 + 128;
+    if (!m->kolibri_pool_pos || !m->kolibri_pool_count || !m->kolibri_pool_ready ||
+        pool_stride == 0 || !rows ||
+        (size_t)S > SIZE_MAX / list_stride / sizeof(int32_t)) {
+        fprintf(stderr, "[kolibri1] sparse attention workspace is unavailable\n");
+        exit(1);
+    }
+
+    int32_t *positions = malloc((size_t)S * list_stride * sizeof(*positions));
+    size_t *counts = calloc((size_t)S, sizeof(*counts));
+    uint8_t *eligible = calloc(rows, 1);
+    float *scores = malloc(rows * sizeof(*scores));
+    float *route_q = malloc((size_t)route_heads * hd * sizeof(*route_q));
+    float *key = malloc((size_t)hd * sizeof(*key));
+    float *block_scores = malloc(block_slots * sizeof(*block_scores));
+    uint8_t *block_eligible = calloc(block_slots, 1);
+    int choose_cap = c->indexer_candidate_blocks > c->indexer_topk
+        ? c->indexer_candidate_blocks : c->indexer_topk;
+    int32_t *chosen = malloc((size_t)choose_cap * sizeof(*chosen));
+    if (!positions || !counts || !eligible || !scores || !route_q || !key || !block_scores ||
+        !block_eligible || !chosen) {
+        fprintf(stderr, "[kolibri1] out of memory preparing sparse attention\n");
+        exit(1);
+    }
+
+    const Q36Row *mr = m->mux_rows;
+    const int is_indexer = c->indexer_layer && c->indexer_layer[layer];
+    for (int s = 0; s < S; s++) {
+        const int pos = mr ? mr[s].pos : pos_base + s;
+        if (pos < 0 || (size_t)pos >= rows) {
+            fprintf(stderr, "[kolibri1] query position %d exceeds KV cache capacity %zu\n", pos, rows);
+            exit(1);
+        }
+        void *K = mr ? mr[s].seq->K[source] : m->K[source];
+        if (!K) {
+            fprintf(stderr, "[kolibri1] layer %d has no K/V cache for source layer %d\n", layer, source);
+            exit(1);
+        }
+        memcpy(route_q, query + (int64_t)s * H * hd,
+               (size_t)route_heads * hd * sizeof(*route_q));
+        kolibri1_round_nvfp4(route_q, (size_t)route_heads * hd);
+
+        int32_t *pool = m->kolibri_pool_pos + (size_t)s * pool_stride;
+        size_t *pool_count = &m->kolibri_pool_count[s];
+        if (is_indexer) {
+            *pool_count = 0;
+            if ((size_t)pos + 1 > block_limit) {
+                const size_t n_blocks = ((size_t)pos + 1) / block_size;
+                memset(block_eligible, 0, block_slots);
+                for (size_t b = 0; b < n_blocks; b++) {
+                    block_eligible[b] = 1;
+                    const size_t start = b * block_size;
+                    for (int d = 0; d < hd; d++) key[d] = 0.0f;
+                    for (size_t t = start; t < start + block_size; t++) {
+                        const int64_t off = q36_kv_at(m, source, 0, (int)t);
+                        for (int d = 0; d < hd; d++) key[d] += q36_kv_read(K, off + d);
+                    }
+                    for (int d = 0; d < hd; d++) key[d] /= (float)block_size;
+                    kolibri1_round_nvfp4(key, (size_t)hd);
+                    block_scores[b] = kolibri1_route_score(
+                        route_q, key, (size_t)route_heads, (size_t)hd);
+                }
+                const size_t n_chosen = kolibri1_select_topk(
+                    block_scores, block_eligible, n_blocks,
+                    (size_t)c->indexer_candidate_blocks, chosen);
+                *pool_count = n_chosen;
+                for (size_t j = 0; j < n_chosen; j++) pool[j] = chosen[j];
+            } else {
+                *pool_count = SIZE_MAX;
+            }
+            m->kolibri_pool_ready[s] = 1;
+        } else if (!m->kolibri_pool_ready[s]) {
+            fprintf(stderr, "[kolibri1] layer %d reuses an indexer pool that was not built in this forward\n", layer);
+            exit(1);
+        }
+
+        kolibri1_candidate_mask(eligible, (size_t)pos, block_size, pool, *pool_count);
+        for (int t = 0; t <= pos; t++) {
+            if (!eligible[t]) continue;
+            const int64_t off = q36_kv_at(m, source, 0, t);
+            for (int d = 0; d < hd; d++) key[d] = q36_kv_read(K, off + d);
+            scores[t] = kolibri1_route_score(route_q, key, (size_t)route_heads, (size_t)hd);
+        }
+        int32_t *row_positions = positions + (size_t)s * list_stride;
+        counts[s] = kolibri1_build_sparse_positions(
+            scores, eligible, (size_t)pos, (size_t)c->indexer_topk, chosen, row_positions);
+    }
+
+    free(eligible); free(scores); free(route_q); free(key);
+    free(block_scores); free(block_eligible); free(chosen);
+    m->kolibri_sparse_pos = positions;
+    m->kolibri_sparse_count = counts;
+    m->kolibri_sparse_stride = list_stride;
+    return positions;
+}
+
+static int kolibri1_cuda_attention(Model *m, int source, const float *query,
+                                   int S, int pos_base, float *ctx) {
+    if (!qt_ready() || !qt_kolibri_attention_available()) return 0;
+    const int H = m->c.q_heads, KV = m->c.kv_heads, hd = m->c.head_dim;
+    const int batch_rows = 32;
+    const Q36Row *mr = m->mux_rows;
+    for (int base = 0; base < S; base += batch_rows) {
+        const int rows = S - base < batch_rows ? S - base : batch_rows;
+        size_t max_positions = 0;
+        for (int r = 0; r < rows; ++r) {
+            const size_t count = m->kolibri_sparse_count[base + r];
+            if (count > max_positions) max_positions = count;
+        }
+        if (!max_positions || max_positions > INT_MAX) return 0;
+
+        size_t elements = (size_t)rows;
+        if (elements > SIZE_MAX / max_positions) return 0;
+        elements *= max_positions;
+        if (elements > SIZE_MAX / (size_t)KV) return 0;
+        elements *= (size_t)KV;
+        if (elements > SIZE_MAX / (size_t)hd / sizeof(float)) return 0;
+        elements *= (size_t)hd;
+        int32_t *counts = malloc((size_t)rows * sizeof(*counts));
+        float *keys = calloc(elements, sizeof(*keys));
+        float *values = calloc(elements, sizeof(*values));
+        if (!counts || !keys || !values) {
+            free(counts); free(keys); free(values);
+            return 0;
+        }
+
+        int packed_ok = 1;
+        for (int r = 0; r < rows && packed_ok; ++r) {
+            const int s = base + r;
+            const size_t count = m->kolibri_sparse_count[s];
+            const int pos = mr ? mr[s].pos : pos_base + s;
+            void *K = mr ? mr[s].seq->K[source] : m->K[source];
+            void *V = mr ? mr[s].seq->V[source] : m->V[source];
+            const int32_t *selected = m->kolibri_sparse_pos + (size_t)s * m->kolibri_sparse_stride;
+            counts[r] = (int32_t)count;
+            if (pos < 0 || !K || !V) { packed_ok = 0; break; }
+            for (size_t j = 0; j < count; ++j) {
+                const int t = selected[j];
+                if (t < 0 || t > pos) { packed_ok = 0; break; }
+                for (int kvh = 0; kvh < KV; ++kvh) {
+                    const int64_t off = q36_kv_at(m, source, kvh, t);
+                    const size_t dst = ((size_t)r * max_positions + j) * KV * hd + (size_t)kvh * hd;
+                    for (int d = 0; d < hd; ++d) {
+                        keys[dst + d] = q36_kv_read(K, off + d);
+                        values[dst + d] = q36_kv_read(V, off + d);
+                    }
+                }
+            }
+        }
+        const int ok = packed_ok && qt_kolibri_attention(
+            ctx + (int64_t)base * H * hd,
+            query + (int64_t)base * H * hd, keys, values, counts,
+            rows, H, KV, hd, (int)max_positions, 1.0f / sqrtf((float)hd));
+        free(counts); free(keys); free(values);
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
 /* Gated Attention (GQA) matching HF Qwen3_5MoeAttention:
  *  - q_proj outputs query(head_dim) ++ attn_output_gate(head_dim); k/v are head_dim.
  *  - per-head q/k RMSNorm (weight [head_dim], 1.0+weight).
@@ -6736,6 +7046,8 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
     int q_out = H * qdim;                      /* q_proj output dim */
     int kv_out = KV * kvd;                     /* k/v_proj output dim */
     int rotary = c->rotary_dim;
+    const int kv_layer = q36_kv_source(c, layer);
+    const int owns_kv = kv_layer == layer;
     /* HF always chunks q_proj output into query(head_dim) ++ gate(head_dim),
      * regardless of the attn_output_gate config flag -- so split whenever the
      * q per-head dim exceeds the (k/v) head dim. */
@@ -6746,8 +7058,10 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
     /* The projections the tier placed answer from VRAM for the whole batch,
      * with one backend call per matrix; unavailable handles use CPU matmul. */
     if (!qtd_batch(l->qth_q, q, x, S, D, q_out))   matmul_d(q, x, &l->q, S, D, q_out);
-    if (!qtd_batch(l->qth_k, k, x, S, D, kv_out))  matmul_d(k, x, &l->k, S, D, kv_out);
-    if (!qtd_batch(l->qth_v, vv, x, S, D, kv_out)) matmul_d(vv, x, &l->v, S, D, kv_out);
+    if (owns_kv) {
+        if (!qtd_batch(l->qth_k, k, x, S, D, kv_out))  matmul_d(k, x, &l->k, S, D, kv_out);
+        if (!qtd_batch(l->qth_v, vv, x, S, D, kv_out)) matmul_d(vv, x, &l->v, S, D, kv_out);
+    }
     /* split q into query (first hd) and gate (next gate_dim), both per head */
     float *query = falloc((int64_t)S*H*hd);
     float *gate  = gate_dim ? falloc((int64_t)S*H*gate_dim) : NULL;   /* qwen3_moe: no gate */
@@ -6779,7 +7093,7 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
             else if (mrope) rope_head_mrope(qh, p3, c->mrope_section, rotary, c->theta);
             else rope_head_partial(qh, pos, rotary, hd, c->theta);
         }
-        for (int kvh = 0; kvh < KV; kvh++) {
+        if (owns_kv) for (int kvh = 0; kvh < KV; kvh++) {
             float *kh = k + (int64_t)s*KV*kvd + kvh*kvd;
             if (l->kn) rmsnorm_row(kh, kh, l->kn, kvd, c->eps);
             if (nope) continue;
@@ -6790,13 +7104,17 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
     }
     /* the step's K and V as the cache keeps them (float16, q36_kv16), before anything reads them:
      * a row reads the same numbers from here as from the cache */
-    if (q36_kv16()) { kv16_round(k, (int64_t)S*KV*kvd); kv16_round(vv, (int64_t)S*KV*kvd); }
-    const int win = c->win_layer && c->win_layer[layer] ? c->window : 0;
+    if (owns_kv && c->kolibri) {
+        kolibri1_round_nvfp4(k, (size_t)S * KV * (size_t)kvd);
+        kolibri1_round_nvfp4(vv, (size_t)S * KV * (size_t)kvd);
+    }
+    if (owns_kv && q36_kv16()) { kv16_round(k, (int64_t)S*KV*kvd); kv16_round(vv, (int64_t)S*KV*kvd); }
+    const int win = c->win_layer && c->win_layer[kv_layer] ? c->window : 0;
     /* A sliding layer's ring (q36_kv_rows): the step's own rows are read from k/vv, where
      * the cache would have them, and go into the ring after the scores; written first, the
      * later rows of a long step would overwrite rows its earlier rows still see. */
-    const int ring = q36_kv_rows(m, layer) != m->max_t ? m->kv_ring : 0;
-    if (!ring)
+    const int ring = owns_kv && q36_kv_rows(m, layer) != m->max_t ? m->kv_ring : 0;
+    if (owns_kv && !ring)
         for (int s = 0; s < S; s++) for (int kvh = 0; kvh < KV; kvh++) {
             int t = mr ? mr[s].pos : pos_base + s;
             void *Kl = mr ? mr[s].seq->K[layer] : m->K[layer], *Vl = mr ? mr[s].seq->V[layer] : m->V[layer];
@@ -6808,7 +7126,7 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
      * rows has overwritten there the window before pos_base, which the next sliding layers still
      * hold, unwritten, in their own buffers. So a step's own check is the first sliding layer's;
      * a multiplexed row's is its own position, a few rows of one conversation at most. */
-    else if (mr || layer == q36_first_ring_layer(m))
+    else if (owns_kv && ring && (mr || layer == q36_first_ring_layer(m)))
         for (int s = 0; s < (mr ? S : 1); s++) {
             int p = mr ? mr[s].pos : pos_base;
             if (!q36_ring_holds(mr ? mr[s].seq->ring_pos : m->ring_pos, ring, p - win + 1, p)) {
@@ -6818,8 +7136,29 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
             }
         }
     float *ctx = falloc((int64_t)S*H*hd);
-    attention_scores_ctx(m, l, layer, query, k, vv, S, pos_base, win, ring, ctx);
-    if (ring)   /* the step's rows into the ring: its last `ring` (an earlier one would be overwritten here) */
+    int32_t *sparse_pos = NULL;
+    if (c->kolibri && !win)
+        sparse_pos = kolibri1_sparse_positions(m, layer, query, S, pos_base);
+    int sparse_cuda = 0;
+    if (sparse_pos)
+        sparse_cuda = kolibri1_cuda_attention(m, q36_kv_source(c, layer), query, S, pos_base, ctx);
+    if (sparse_cuda) {
+        static int noted = 0;
+        if (!noted) {
+            fprintf(stderr, "[CUDA] qwen36: Kolibri sparse attention core on GPU; routing remains on CPU\n");
+            noted = 1;
+        }
+    }
+    if (!sparse_cuda)
+        attention_scores_ctx(m, l, kv_layer, query, k, vv, S, pos_base, win, ring, ctx);
+    if (sparse_pos) {
+        free(sparse_pos);
+        free((void *)m->kolibri_sparse_count);
+        m->kolibri_sparse_pos = NULL;
+        m->kolibri_sparse_count = NULL;
+        m->kolibri_sparse_stride = 0;
+    }
+    if (owns_kv && ring)   /* the step's rows into the ring: its last `ring` (an earlier one would be overwritten here) */
         for (int s = !mr && S > ring ? S - ring : 0; s < S; s++) {
             int t = mr ? mr[s].pos : pos_base + s;
             void *Kl = mr ? mr[s].seq->K[layer] : m->K[layer], *Vl = mr ? mr[s].seq->V[layer] : m->V[layer];
@@ -8423,6 +8762,21 @@ static int layers_forward_control(Model *m, float *x, int S, int pos_base,
                                   int allow_prefetch, FILE *lf, Q36StepControl *control) {
     Cfg *c = &m->c;
     int D = c->hidden;
+    if (c->kolibri) {
+        const size_t stride = (size_t)c->indexer_candidate_blocks;
+        if (!stride || (size_t)S > SIZE_MAX / stride / sizeof(int32_t)) {
+            fprintf(stderr, "[kolibri1] invalid per-forward indexer workspace size\n");
+            exit(1);
+        }
+        m->kolibri_pool_pos = calloc((size_t)S * stride, sizeof(*m->kolibri_pool_pos));
+        m->kolibri_pool_count = calloc((size_t)S, sizeof(*m->kolibri_pool_count));
+        m->kolibri_pool_ready = calloc((size_t)S, sizeof(*m->kolibri_pool_ready));
+        if (!m->kolibri_pool_pos || !m->kolibri_pool_count || !m->kolibri_pool_ready) {
+            fprintf(stderr, "[kolibri1] out of memory allocating per-forward indexer pools\n");
+            exit(1);
+        }
+        m->kolibri_pool_stride = stride;
+    }
     float *nrm = falloc((int64_t)S*D), *tmp = falloc((int64_t)S*D);
     for (int i = layer_begin; i < layer_end; i++) {
         if (control && (control->result = control->poll(control->ctx))) break;
@@ -8440,6 +8794,9 @@ static int layers_forward_control(Model *m, float *x, int S, int pos_base,
             tm_add(S, 0, tm_now()-_t0);
         }
         if (lf) fwrite(tmp + (int64_t)(S-1)*D, sizeof(float), D, lf);   /* sublayer output */
+        if (c->kolibri)
+            for (int s = 0; s < S; s++)
+                rmsnorm_row(tmp + (int64_t)s*D, tmp + (int64_t)s*D, l->attn_post_ln, D, c->eps);
         if (c->muse) for (int s = 0; s < S; s++) rmsnorm_plain(tmp + (int64_t)s*D, tmp + (int64_t)s*D, D, c->post_eps);
         if (c->lfm3) for (int s = 0; s < S; s++) rmsnorm_row(tmp + (int64_t)s*D, tmp + (int64_t)s*D, l->post_op, D, c->eps);
         q36_residual(x, tmp, l->ra_a, l->ra_b, S, D);
@@ -8450,6 +8807,9 @@ static int layers_forward_control(Model *m, float *x, int S, int pos_base,
         _t0 = tm_now();
         moe(m, l, i, nrm, S, tmp);
         tm_add(S, 2, tm_now()-_t0);
+        if (c->kolibri)
+            for (int s = 0; s < S; s++)
+                rmsnorm_row(tmp + (int64_t)s*D, tmp + (int64_t)s*D, l->ffn_post_ln, D, c->eps);
         if (c->muse) for (int s = 0; s < S; s++) rmsnorm_scaled(tmp + (int64_t)s*D, tmp + (int64_t)s*D, l->post_fn, D, c->post_eps);
         if (c->lfm3) for (int s = 0; s < S; s++) rmsnorm_row(tmp + (int64_t)s*D, tmp + (int64_t)s*D, l->post_ffn, D, c->eps);
         q36_residual(x, tmp, l->rf_a, l->rf_b, S, D);
@@ -8462,6 +8822,11 @@ static int layers_forward_control(Model *m, float *x, int S, int pos_base,
     /* The last layer also has a boundary, before logits and prefix recording. */
     if (control && !control->result) control->result = control->poll(control->ctx);
     free(nrm); free(tmp);
+    if (c->kolibri) {
+        free(m->kolibri_pool_pos); free(m->kolibri_pool_count); free(m->kolibri_pool_ready);
+        m->kolibri_pool_pos = NULL; m->kolibri_pool_count = NULL; m->kolibri_pool_ready = NULL;
+        m->kolibri_pool_stride = 0;
+    }
     return control ? control->result : 0;
 }
 
@@ -8480,7 +8845,7 @@ static void layers_forward_range(Model *m, float *x, int S, int pos_base,
 #define Q36_CPU_ROWS 4096
 static int layers_forward_rows(Model *m, float *x, int S, int pos_base, int layer_begin, FILE *lf,
                                Q36StepControl *control) {
-    const int C = lf || m->kv_ring ? S : Q36_CPU_ROWS;
+    const int C = lf || (m->kv_ring && !m->c.kolibri) ? S : Q36_CPU_ROWS;
     for (int s0 = 0; s0 < S; s0 += C) {
         const int n = S - s0 < C ? S - s0 : C;
         if (layers_forward_control(m, x + (int64_t)s0 * m->c.hidden, n, pos_base + s0, layer_begin,
@@ -8971,11 +9336,11 @@ static int q36_seq_alloc(Model *m, Q36Seq *q) {
         for (int r = 0; ok && r < m->kv_ring; r++) q->ring_pos[r] = -1;
     }
     for (int i = 0; ok && i < n; i++) {
-        if (c->is_attn[i]) {
+        if (c->is_attn[i] && q36_kv_source(c, i) == i) {
             size_t kv = (size_t)c->kv_heads * q36_kv_rows(m, i) * c->k_head_dim;
             q->K[i] = malloc(kv * q36_kv_es()); q->V[i] = malloc(kv * q36_kv_es());
             ok = q->K[i] && q->V[i];
-        } else if (m->DN_rec[i]) {
+        } else if (!c->is_attn[i] && m->DN_rec[i]) {
             q->DN_rec[i] = calloc(q36_rec_cells(c), sizeof(float));
             q->DN_conv[i] = calloc((size_t)c->dn_conv_dim * (c->dn_convk - 1), sizeof(float));
             ok = q->DN_rec[i] && q->DN_conv[i];
@@ -9885,7 +10250,9 @@ static void ensure_kv(Model *m){
         const int top = qwen36_max_ctx(), R = q36_ring_for(c, top);
         double b = 0;
         for (int i = 0; i < c->n_layers; i++)
-            if (c->is_attn[i]) b += 2.0 * c->kv_heads * c->k_head_dim * (double)q36_kv_es() * (R && c->win_layer && c->win_layer[i] ? R : top);
+            if (c->is_attn[i] && q36_kv_source(c, i) == i)
+                b += 2.0 * c->kv_heads * c->k_head_dim * (double)q36_kv_es() *
+                     (R && c->win_layer && c->win_layer[i] ? R : top);
         if (coli_kv_plan_host(b, compat_mem_available_gb() * 1e9)) m->max_t = top;
     }
 #ifdef COLI_CUDA
@@ -9925,7 +10292,7 @@ static void ensure_kv(Model *m){
     const int parallel_copy = 0;
 #endif
     for (int i = 0; i < c->n_layers; i++){
-        if (c->is_attn[i]){
+        if (c->is_attn[i] && q36_kv_source(c, i) == i){
             int64_t kvd = c->k_head_dim;
             int win = ring && c->win_layer && c->win_layer[i];
             if (win && old_ring == ring && oldK && oldK[i]) {   /* the ring as it is */
@@ -12478,7 +12845,8 @@ static size_t q36_kv_later(Model *m) {
     Cfg *c = &m->c; int ctx = qwen36_max_ctx(), R = q36_ring_for(c, ctx);
     size_t row = (size_t)c->kv_heads * c->k_head_dim * 2 * q36_kv_es(), b = 0;
     for (int i = 0; i < c->n_layers; i++)
-        if (c->is_attn[i]) b += row * (size_t)(R && c->win_layer && c->win_layer[i] ? R : ctx);
+        if (c->is_attn[i] && q36_kv_source(c, i) == i)
+            b += row * (size_t)(R && c->win_layer && c->win_layer[i] ? R : ctx);
     int thr = 1;
 #ifdef _OPENMP
     thr = omp_get_max_threads();
@@ -12868,8 +13236,10 @@ int main(int argc, char **argv) {
     /* COLI_VK_CHAIN: every layer's dense chain on the device (qwen36_chain.h); the
      * CUDA expert tier and a qpack container keep it off, as they keep the tier off */
     /* measured on a Radeon 780M: decode and prefill both faster (docs/vulkan.md) */
-    if (g_vk_ready && !qq_active())
+    if (g_vk_ready && !qq_active() && !m.c.kolibri)
         g_vk_chain = coli_vk_chain_decide("qwen36", vkt_wanted() && m.c.n_experts > 0, COLI_VK_CHAIN_ON);
+    if (g_vk_ready && m.c.kolibri)
+        fprintf(stderr, "[VK] qwen36: Kolibri sparse attention uses the CPU path; dense layer chain disabled\n");
     if (g_vk_chain && g_q36_mux_slots > 1)
         fprintf(stderr, "[VK] qwen36: KV_SLOTS=%d: the dense chain keeps each conversation's state on the device while there "
                         "is room, and runs its prompts and every conversation's decode rows (COLI_VK_CHAIN_MUX caps the places)\n",
@@ -13032,7 +13402,7 @@ int main(int argc, char **argv) {
     /* the CUDA chain uploads its own router, DeltaNet b|a and gate rows after the tier sized
      * its budget: out of the tier's allowance, or the tier fills the card and the chain's
      * prompt scratch and KV mirror find no room (Muse Spark's f32 router: 496 MiB) */
-    if (q36cc_env_on() && getenv("COLI_CUDA") && getenv("COLI_CUDA")[0] == '1') {
+    if (!m.c.kolibri && q36cc_env_on() && getenv("COLI_CUDA") && getenv("COLI_CUDA")[0] == '1') {
         qt_reserve(q36cc_own_bytes(&m));
         {   /* and the KV mirrors of a model whose chain needs them whole, at the least the chain starts with (a short chat's) */
             const int ctx = qwen36_max_ctx(), least = ctx < 8192 ? ctx : 8192;
@@ -13188,7 +13558,12 @@ int main(int argc, char **argv) {
         int chain_up = 0;
 #ifdef COLI_CUDA
         const Q36Checkpoint profile_checkpoint = q36_qualified_checkpoint(snap);
-        if (q36cc_env_on() && q36cc_setup(&m, g_q36_mux_slots, &profile_checkpoint)) { g_cuda_chain = 1; chain_up = 1; atexit(cc_shutdown); }
+        if (!m.c.kolibri && q36cc_env_on() &&
+            q36cc_setup(&m, g_q36_mux_slots, &profile_checkpoint)) {
+            g_cuda_chain = 1; chain_up = 1; atexit(cc_shutdown);
+        } else if (m.c.kolibri && q36cc_env_on()) {
+            fprintf(stderr, "[CUDA] qwen36: Kolibri sparse attention uses the CPU path; dense layer chain disabled\n");
+        }
 #endif
         /* prism.hadamard: the per-layer DeltaNet step reads the host's rows into in_proj and out_proj without the rotation */
         if (!chain_up && dn_gpu_env_on() && !g_hd_block) {
@@ -13422,7 +13797,7 @@ typedef struct {
 } Qwen36SegmentSession;
 
 static void qwen36_segment_layer_free(Layer *layer) {
-    free(layer->in_ln); free(layer->post_ln);
+    free(layer->in_ln); free(layer->post_ln); free(layer->attn_post_ln); free(layer->ffn_post_ln);
     qw_free(&layer->q); qw_free(&layer->k); qw_free(&layer->v); qw_free(&layer->o);
     free(layer->qn); free(layer->kn); qw_free(&layer->gate); free(layer->gate_bias);
     qw_free(&layer->ag); qw_free(&layer->lat_d); qw_free(&layer->lat_u);

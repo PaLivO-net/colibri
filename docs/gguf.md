@@ -25,6 +25,7 @@ colibri runs the GGUF files people already have on disk. The ggml blocks are com
 | `flint` | Flint (RecursiveSI/flint; [qwen36.md](qwen36.md#flint)) | qwen36 |
 | `muse-spark` | Muse Spark Open, text ([qwen36.md](qwen36.md#muse-spark-open)) | qwen36 |
 | `lfm3` | LFM3-VL, text, and pictures with the `mmproj-*.gguf` next to it ([qwen36.md](qwen36.md#lfm3-vl)) | qwen36 |
+| `kolibri1` | Kolibri-1 / Kolibri-1.1 ([qwen36.md](qwen36.md#kolibri-11); sparse attention runs on CPU) | qwen36 |
 | `qwen4exp`, `qwen4moe` | Qwen3.8-Flash-Next and Qwen4-35B-A3B (their MTP heads; Qwen4's pictures with the `mmproj-*.gguf` next to it; ISTA-DASLab's n-gram table from `ngram/`, [qwen38.md](qwen38.md#qwen4-35b-a3b)) | qwen38 |
 | `deepseek4` | DeepSeek V4 Flash | deepseek_v4 |
 | `deepseek41` | DeepSeek V4.1 Flash (files with e4m3 engram rows, and the published K-quant and IQ files; `dflash`, its DSpark head, with `--mtp`) | deepseek_v41 |

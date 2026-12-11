@@ -22,7 +22,8 @@ serve`, `coli web` and the planner treat it like any other.
 Supported architectures: qwen35moe (Qwen3.5 / Qwen3.6 MoE -> qwen36 engine), qwen35 (their
 dense models -> qwen36 engine), qwen3moe (Qwen3 MoE, Qwen3-Coder -> qwen36 engine), qwen3 (the dense
 Qwen3 -> qwen36 engine), flint (Flint -> qwen36 engine), muse-spark (Muse Spark Open -> qwen36
-engine), lfm3 (LFM3-VL's text model -> qwen36 engine), qwen4exp (Qwen3.8-Flash-Next -> qwen38 engine), deepseek4 (DeepSeek V4
+engine), lfm3 (LFM3-VL's text model -> qwen36 engine), kolibri1 (Kolibri-1 / Kolibri-1.1 -> qwen36 engine),
+qwen4exp (Qwen3.8-Flash-Next -> qwen38 engine), deepseek4 (DeepSeek V4
 Flash -> deepseek_v4 engine), inkling (Inkling -> inkling engine), inkling2 (Inkling-2-Small and
 unsloth's Inkling-2-Mini files -> inkling engine), inkling2_loop (Inkling-2-Mini as mainline llama.cpp
 lays it out, unsloth's Mainline_Support files -> inkling engine), glm5-next (GLM-5.3-Flash ->
@@ -1122,6 +1123,89 @@ def olmoe_config(meta, tensors, overrides=None):
     return cfg, layers
 
 
+def kolibri1_config(meta, tensors, overrides=None):
+    """Kolibri-1.1 as the qwen36 engine's config.json, validating its sparse/KV-sharing contract."""
+    p = "kolibri1."
+    need = lambda k: meta[p + k] if (p + k) in meta else sys.exit(f"GGUF metadata lacks {p + k}")
+    layers = int(need("block_count"))
+    emb = tensors.get("token_embd.weight") or sys.exit("GGUF has no token_embd.weight")
+    heads = int(need("attention.head_count"))
+    kv_heads = int(need("attention.head_count_kv"))
+    sliding = need("attention.sliding_window_pattern")
+    indexers = need("attention.indexer.types")
+    kv_sources = need("attention.kv_source_map")
+    if not isinstance(sliding, (list, tuple)) or len(sliding) != layers:
+        sys.exit(f"{p}attention.sliding_window_pattern must contain {layers} values")
+    if not isinstance(indexers, (list, tuple)) or len(indexers) != layers:
+        sys.exit(f"{p}attention.indexer.types must contain {layers} values")
+    if not isinstance(kv_sources, (list, tuple)) or len(kv_sources) != layers:
+        sys.exit(f"{p}attention.kv_source_map must contain {layers} values")
+
+    dense_layers = int(meta.get(p + "leading_dense_block_count", 0))
+    dense_inter = int(need("feed_forward_length"))
+    shared_count = int(need("expert_shared_count"))
+    shared_inter = int(need("expert_shared_feed_forward_length"))
+    window = int(need("attention.sliding_window"))
+    top_k = int(need("attention.indexer.top_k"))
+    block_size = int(need("attention.indexer.candidate_block_size"))
+    top_k_blocks = int(need("attention.indexer.candidate_top_k_blocks"))
+    if shared_count != 1 or shared_inter <= 0 or window <= 0:
+        sys.exit("kolibri1: expected one shared expert with positive width and a positive sliding window")
+    if dense_layers < 0 or dense_layers >= layers or (dense_layers and dense_inter <= 0):
+        sys.exit(f"kolibri1: invalid dense prefix length {dense_layers} for {layers} layers")
+    if top_k <= 0 or block_size <= 0 or top_k_blocks <= 0:
+        sys.exit("kolibri1: sparse indexer top-k, candidate block size and candidate block count must be positive")
+
+    seen_indexer = False
+    for i, (is_sliding, is_indexer, source) in enumerate(zip(sliding, indexers, kv_sources)):
+        if not isinstance(is_sliding, bool) or not isinstance(is_indexer, bool):
+            sys.exit(f"kolibri1: sliding-window and indexer metadata must be boolean (layer {i})")
+        if not isinstance(source, int) or source < 0 or source > i:
+            sys.exit(f"kolibri1: invalid KV source {source!r} for layer {i}")
+        if is_sliding:
+            if is_indexer or source != i:
+                sys.exit(f"kolibri1: sliding layer {i} cannot index or share K/V")
+        else:
+            if not is_indexer and not seen_indexer:
+                sys.exit(f"kolibri1: full-attention layer {i} reuses an indexer before one is defined")
+            if source != i and (sliding[source] or kv_sources[source] != source):
+                sys.exit(f"kolibri1: layer {i} shares K/V from an invalid source layer {source}")
+            seen_indexer |= is_indexer
+    if not seen_indexer:
+        sys.exit("kolibri1: sparse attention requires at least one indexer layer")
+
+    cfg = {
+        "model_type": "kolibri1", "architectures": ["Kolibri1_1ForCausalLM"],
+        "hidden_size": int(need("embedding_length")),
+        "num_hidden_layers": layers,
+        "num_attention_heads": heads, "num_key_value_heads": kv_heads,
+        "head_dim": int(meta.get(p + "attention.key_length", int(need("embedding_length")) // heads)),
+        "num_experts": int(need("expert_count")),
+        "num_experts_per_tok": int(need("expert_used_count")),
+        "intermediate_size": int(need("expert_feed_forward_length")),
+        "shared_expert_count": shared_count, "shared_intermediate_size": shared_inter,
+        "num_dense_layers": dense_layers, "dense_intermediate_size": dense_inter,
+        "norm_topk_prob": bool(need("expert_weights_norm")),
+        "expert_gating_func": int(need("expert_gating_func")),
+        "vocab_size": int(emb["dims"][1]),
+        "rms_norm_eps": float(meta.get(p + "attention.layer_norm_rms_epsilon", 1e-5)),
+        "max_position_embeddings": int(meta.get(p + "context_length", 4096)),
+        "rope_theta": float(meta.get(p + "rope.freq_base", 10000.0)),
+        "layer_types": ["sliding_attention" if is_sliding else "full_attention" for is_sliding in sliding],
+        "sliding_window": window, "sliding_window_pattern": list(sliding),
+        "kv_source_map": list(kv_sources), "indexer_types": list(indexers),
+        "indexer_top_k": top_k, "indexer_candidate_block_size": block_size,
+        "indexer_candidate_top_k_blocks": top_k_blocks,
+        "indexer_num_sink_tokens": 8, "indexer_num_local_tokens": 128,
+        "kv_cache_qat": True,
+        "tie_word_embeddings": "output.weight" not in tensors,
+        "hidden_act": "silu",
+        "bos_token_id": meta.get("tokenizer.ggml.bos_token_id"),
+        "eos_token_id": meta.get("tokenizer.ggml.eos_token_id"),
+    }
+    return cfg, layers
+
+
 def qwen4exp_config(meta, tensors, overrides=None):
     """Qwen3.8-Flash-Next / Qwen4-35B-A3B (llama.cpp's qwen4exp / qwen4moe) as the qwen38
     engine's config.json. The PLE table is one tensor here (per_layer_token_embd), so
@@ -1211,7 +1295,7 @@ def qwen4exp_config(meta, tensors, overrides=None):
 
 
 COPY_UNREAD = {"qwen4exp", "qwen4moe"}   # their engine does not read the colibri container (copy mode)
-ARCHES = {"qwen35moe": qwen35moe_config, "qwen35": qwen35_config, "qwen3moe": qwen3moe_config, "qwen3": qwen3_config, "flint": flint_config, "muse-spark": muse_config, "lfm3": lfm3_config, "deepseek4": deepseek4_config, "inkling": inkling_config, "inkling2": inkling2_config, "inkling2_loop": inkling2_loop_config, "glm5-next": glm5next_config, "glm-dsa": glmdsa_config, "mistral-large4": mistral_large4_config, "mimo2": mimo2_config, "deepseek41": deepseek41_config, "kimi-k3": kimik3_config, "olmoe": olmoe_config, "qwen4exp": qwen4exp_config, "qwen4moe": qwen4exp_config}
+ARCHES = {"qwen35moe": qwen35moe_config, "qwen35": qwen35_config, "qwen3moe": qwen3moe_config, "qwen3": qwen3_config, "flint": flint_config, "muse-spark": muse_config, "lfm3": lfm3_config, "kolibri1": kolibri1_config, "deepseek4": deepseek4_config, "inkling": inkling_config, "inkling2": inkling2_config, "inkling2_loop": inkling2_loop_config, "glm5-next": glm5next_config, "glm-dsa": glmdsa_config, "mistral-large4": mistral_large4_config, "mimo2": mimo2_config, "deepseek41": deepseek41_config, "kimi-k3": kimik3_config, "olmoe": olmoe_config, "qwen4exp": qwen4exp_config, "qwen4moe": qwen4exp_config}
 
 # unsloth ships Qwen3.8-Flash-Next's MTP head apart, in an MTP/ folder of the repository:
 # shared-* borrow token_embd and output from the model (the engine always does), the

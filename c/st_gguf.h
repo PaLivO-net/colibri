@@ -431,6 +431,37 @@ static const st_gg_name st_gg_olmoe_layer[] = {
     {"ffn_down_exps.weight", "mlp.experts.%d.down_proj.weight"},
     {NULL, NULL}};
 
+/* Kolibri-1 / Kolibri-1.1: llama.cpp's GGUF tensor names, exposed to the
+ * qwen36 loader under the HF names its dense and expert loaders already use. */
+static const st_gg_name st_gg_kolibri1_glob[] = {
+    {"token_embd.weight", "model.embed_tokens.weight"},
+    {"output_norm.weight", "model.norm.weight"},
+    {"output.weight", "lm_head.weight"},
+    {NULL, NULL}};
+static const st_gg_name st_gg_kolibri1_layer[] = {
+    {"attn_norm.weight", "input_layernorm.weight"},
+    {"attn_post_norm.weight", "attn_post_norm.weight"},
+    {"attn_q.weight", "self_attn.q_proj.weight"},
+    {"attn_k.weight", "self_attn.k_proj.weight"},
+    {"attn_v.weight", "self_attn.v_proj.weight"},
+    {"attn_output.weight", "self_attn.o_proj.weight"},
+    {"attn_q_norm.weight", "self_attn.q_norm.weight"},
+    {"attn_k_norm.weight", "self_attn.k_norm.weight"},
+    {"ffn_norm.weight", "post_attention_layernorm.weight"},
+    {"ffn_post_norm.weight", "ffn_post_norm.weight"},
+    {"ffn_gate_inp.weight", "mlp.gate.weight"},
+    {"exp_probs_b.bias", "mlp.gate.e_score_correction_bias"},
+    {"ffn_gate.weight", "mlp.gate_proj.weight"},
+    {"ffn_up.weight", "mlp.up_proj.weight"},
+    {"ffn_down.weight", "mlp.down_proj.weight"},
+    {"ffn_gate_exps.weight", "mlp.experts.%d.gate_proj.weight"},
+    {"ffn_up_exps.weight", "mlp.experts.%d.up_proj.weight"},
+    {"ffn_down_exps.weight", "mlp.experts.%d.down_proj.weight"},
+    {"ffn_gate_shexp.weight", "mlp.shared_expert.gate_proj.weight"},
+    {"ffn_up_shexp.weight", "mlp.shared_expert.up_proj.weight"},
+    {"ffn_down_shexp.weight", "mlp.shared_expert.down_proj.weight"},
+    {NULL, NULL}};
+
 /* Qwen-Image-2.1's denoiser (qwen_image): unsloth's GGUFs keep the diffusers checkpoint's names
  * under "model.diffusion_model.", as ComfyUI loads them, with one tensor of their own: each
  * block's img_mlp.gate_up [2 * mlp][dim], the rows of gate_layer then those of proj (checked on
@@ -460,6 +491,7 @@ static const st_gg_name st_gg_q3vl_layer[] = {
 
 static const st_gg_map st_gguf_maps[] = {
     {"olmoe", "model.layers.%d.", st_gg_olmoe_glob, st_gg_olmoe_layer, NULL, NULL},
+    {"kolibri1", "model.layers.%d.", st_gg_kolibri1_glob, st_gg_kolibri1_layer, NULL, NULL},
     {"mimo2", "model.layers.%d.", st_gg_mimo_glob, st_gg_mimo_layer, NULL, NULL},
     {"glm-dsa", "model.layers.%d.", st_gg_gdsa_glob, st_gg_gdsa_layer, NULL, NULL},
     {"mistral-large4", "model.layers.%d.", st_gg_ml4_glob, st_gg_ml4_layer, NULL, NULL},

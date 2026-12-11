@@ -254,6 +254,15 @@ COLI_CUDA_DLLEXPORT int coli_cuda_matmul(ColiCudaTensor **tensor,
 COLI_CUDA_DLLEXPORT int coli_cuda_vision_attention(int device, float *out, const float *qkv,
                                                    int n, int heads, int D, float scale);
 
+/* Kolibri-1.1 sparse GQA attention. q is [S,H,D], k/v are packed as
+ * [S,max_positions,KVH,D], and counts gives each row's live prefix. The host
+ * has already selected and gathered the NVFP4-rounded K/V rows. 1 on success;
+ * 0 leaves out untouched for the CPU fallback. Optional for older DLLs. */
+COLI_CUDA_DLLEXPORT int coli_cuda_kolibri_attention(int device, float *out,
+        const float *q, const float *k, const float *v, const int32_t *counts,
+        int S, int H, int KVH, int D, int max_positions, float scale);
+int coli_cuda_kolibri_attention_available(void);
+
 /* A vision tower's matrix (the Qwen family's, qwen38_vision.h): y [S][O] = x [S][I] w^T, w [O][I], all
  * float32, the chain's tiled f32 GEMM (TF32 in three parts on sm_80 and later, f32's precision within a
  * few units). w, x and y cross for the call and their device copies are freed after it. 1 on success;

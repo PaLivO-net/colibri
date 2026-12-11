@@ -210,6 +210,11 @@ int  qt_ready(void);
 int  qt_vision_matmul(float *y, const float *x, const float *w, int rows, int in, int out);
 /* the tower's attention on the same card (coli_cuda_vision_attention): 1 when the card did it */
 int  qt_vision_attention(float *out, const float *qkv, int n, int heads, int D, float scale);
+/* Kolibri sparse attention over host-gathered, NVFP4-rounded K/V rows. */
+int  qt_kolibri_attention(float *out, const float *q, const float *k, const float *v,
+                          const int32_t *counts, int S, int H, int KVH, int D,
+                          int max_positions, float scale);
+int  qt_kolibri_attention_available(void);
 /* x [n][heads * D] through `count` of the tower's blocks on the same card (coli_cuda_vision_blocks);
  * mats: QT_VIS_MATS host arrays a block, norm1 w b, norm2 w b, qkv w b, proj w b, fc1 w b, fc2 w b.
  * 1 when the card did them all (x their output), 0 and x untouched otherwise */
@@ -412,6 +417,8 @@ static inline void *qt_lmhead_tensor(int*b){(void)b;return NULL;}
 static inline int  qt_ready(void){return 0;}
 static inline int  qt_vision_matmul(float *y,const float *x,const float *w,int r,int i,int o){(void)y;(void)x;(void)w;(void)r;(void)i;(void)o;return 0;}
 static inline int  qt_vision_attention(float *o,const float *q,int n,int h,int d,float s){(void)o;(void)q;(void)n;(void)h;(void)d;(void)s;return 0;}
+static inline int  qt_kolibri_attention(float *o,const float *q,const float *k,const float *v,const int32_t *c,int S,int H,int KVH,int D,int P,float s){(void)o;(void)q;(void)k;(void)v;(void)c;(void)S;(void)H;(void)KVH;(void)D;(void)P;(void)s;return 0;}
+static inline int  qt_kolibri_attention_available(void){return 0;}
 static inline int  qt_vision_blocks(float *x,int n,int h,int d,int i,float e,const float *c,const float *s,const float *const *m,int k){(void)x;(void)n;(void)h;(void)d;(void)i;(void)e;(void)c;(void)s;(void)m;(void)k;return 0;}
 static inline unsigned qt_chain_epoch(void){return 0;}
 struct ColiCudaTensor;

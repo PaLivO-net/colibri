@@ -37,9 +37,22 @@ COLI_MODEL=~/Models/qwen36_i4_gs64 ./c/coli chat
 ```
 
 `coli` reads the model's `config.json` and matches its `model_type` against the
-family registry (`qwen3_5_moe` / `qwen3_5_moe_text` — an exact match, so other
-Qwen architectures are not claimed by this engine), picks it, and drives it over the serve protocol — `coli web` and
+family registry (`qwen3_5_moe` / `qwen3_5_moe_text` and `kolibri1`), picks it,
+and drives it over the serve protocol — `coli web` and
 `coli serve` (OpenAI-compatible API) work the same way.
+
+## Kolibri-1.1
+
+The qwen36 engine accepts Kolibri-1.1 GGUFs through `coli import`. Its CPU
+forward implements shared K/V caches, sliding-window layers, the dense prefix,
+post-branch norms, NVFP4-rounded K/V and sparse indexer routing with sink and
+recent-token attention. With a CUDA/HIP build, an initialized CUDA tier and a
+backend exporting the new operation, the selected-key GQA attention core can
+run on the GPU; route scoring, block-pool selection and KV gathering remain on
+the CPU. Older backend DLLs and failed/unavailable GPU calls fall back to CPU
+attention. The full CUDA layer chain, Vulkan and Metal sparse attention are
+not implemented, so those dense chains remain disabled for Kolibri rather than
+silently bypassing sparse attention.
 
 Tool calling is supported through the HTTP gateway using Qwen3.6's native
 `<tool_call>` / `<tool_response>` protocol. The gateway translates between

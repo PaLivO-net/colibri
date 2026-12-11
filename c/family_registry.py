@@ -1594,7 +1594,7 @@ FAMILIES = (
         # lfm3: LFM3 (LiquidAI/LFM3-VL, its text model; lfm3_vl the checkpoint's own type),
         # dense, short gated convolutions beside attention layers.
         model_types=("qwen3_5_moe", "qwen3_5_moe_text", "qwen3_5", "qwen3_5_text", "qwen3_moe", "qwen3", "flint",
-                     "muse_spark", "lfm3", "lfm3_vl"),
+                     "muse_spark", "lfm3", "lfm3_vl", "kolibri1"),
         display_name="Qwen3.6-35B-A3B",
         display_scale="35B",
         # Both checkpoints declare qwen3_5_moe_text. Keyed on the three
@@ -1626,6 +1626,8 @@ FAMILIES = (
             DisplayVariant((("num_hidden_layers", 24), ("hidden_size", 2048),
                             ("intermediate_size", 7680)),
                            "LFM3-VL-2B", "2B", model_id="lfm3-vl-2b-colibri"),
+            DisplayVariant((("model_type", "kolibri1"),),
+                           "Kolibri-1.1", "78B", model_id="kolibri-1.1-colibri"),
         ),
         engine_artifact="qwen36",
         engine_aliases=(),

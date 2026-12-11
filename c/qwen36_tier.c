@@ -1354,6 +1354,16 @@ int qt_vision_matmul(float *y, const float *x, const float *w, int rows, int in,
 int qt_vision_attention(float *out, const float *qkv, int n, int heads, int D, float scale){
     return G.on && G.ndev > 0 && coli_cuda_vision_attention(G.dev[0], out, qkv, n, heads, D, scale);
 }
+int qt_kolibri_attention(float *out, const float *q, const float *k, const float *v,
+                          const int32_t *counts, int S, int H, int KVH, int D,
+                          int max_positions, float scale) {
+    return G.on && G.ndev > 0 &&
+           coli_cuda_kolibri_attention(G.dev[0], out, q, k, v, counts, S, H, KVH, D,
+                                       max_positions, scale);
+}
+int qt_kolibri_attention_available(void) {
+    return G.on && G.ndev > 0 && coli_cuda_kolibri_attention_available();
+}
 int qt_vision_blocks(float *x, int n, int heads, int D, int inter, float eps, const float *cos_t, const float *sin_t,
                      const float *const *mats, int count){
     if(!G.on || G.ndev < 1 || count < 1 || !mats) return 0;
