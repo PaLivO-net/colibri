@@ -6860,112 +6860,71 @@ static void attention_scores_ctx(Model *m, Layer *l, int layer,
     }
 }
 
+typedef struct {
+    Model *model;
+    int source_layer;
+} Kolibri1KvReader;
+
+static int kolibri1_read_route_key(void *context, int row, int position,
+                                   float *key, size_t head_dim) {
+    const Kolibri1KvReader *reader = context;
+    Model *m = reader->model;
+    const Q36Row *mr = m->mux_rows;
+    void *K = mr ? mr[row].seq->K[reader->source_layer] : m->K[reader->source_layer];
+    if (!K) return 0;
+    const int64_t offset = q36_kv_at(m, reader->source_layer, 0, position);
+    for (size_t d = 0; d < head_dim; ++d)
+        key[d] = q36_kv_read(K, offset + (int64_t)d);
+    return 1;
+}
+
 static int32_t *kolibri1_sparse_positions(Model *m, int layer, const float *query,
                                           int S, int pos_base) {
     Cfg *c = &m->c;
     const size_t rows = (size_t)(m->kv_cap > 0 ? m->kv_cap : m->max_t);
-    const size_t block_size = (size_t)c->indexer_block_size;
-    const size_t block_limit = block_size * (size_t)c->indexer_candidate_blocks;
-    const size_t block_slots = (rows + block_size - 1) / block_size;
-    const int H = c->q_heads, KV = c->kv_heads, hd = c->head_dim;
-    const int route_heads = H / KV;
-    const int source = q36_kv_source(c, layer);
-    const size_t pool_stride = m->kolibri_pool_stride;
-    const size_t route_cap = c->indexer_topk < (int)block_limit
-        ? (size_t)c->indexer_topk : block_limit;
-    const size_t list_stride = route_cap + 8 + 128;
-    if (!m->kolibri_pool_pos || !m->kolibri_pool_count || !m->kolibri_pool_ready ||
-        pool_stride == 0 || !rows ||
-        (size_t)S > SIZE_MAX / list_stride / sizeof(int32_t)) {
-        fprintf(stderr, "[kolibri1] sparse attention workspace is unavailable\n");
+    int *query_positions = malloc((size_t)S * sizeof(*query_positions));
+    if (!query_positions) {
+        fprintf(stderr, "[kolibri1] out of memory preparing query positions\n");
         exit(1);
     }
-
-    int32_t *positions = malloc((size_t)S * list_stride * sizeof(*positions));
-    size_t *counts = calloc((size_t)S, sizeof(*counts));
-    uint8_t *eligible = calloc(rows, 1);
-    float *scores = malloc(rows * sizeof(*scores));
-    float *route_q = malloc((size_t)route_heads * hd * sizeof(*route_q));
-    float *key = malloc((size_t)hd * sizeof(*key));
-    float *block_scores = malloc(block_slots * sizeof(*block_scores));
-    uint8_t *block_eligible = calloc(block_slots, 1);
-    int choose_cap = c->indexer_candidate_blocks > c->indexer_topk
-        ? c->indexer_candidate_blocks : c->indexer_topk;
-    int32_t *chosen = malloc((size_t)choose_cap * sizeof(*chosen));
-    if (!positions || !counts || !eligible || !scores || !route_q || !key || !block_scores ||
-        !block_eligible || !chosen) {
-        fprintf(stderr, "[kolibri1] out of memory preparing sparse attention\n");
-        exit(1);
-    }
-
     const Q36Row *mr = m->mux_rows;
-    const int is_indexer = c->indexer_layer && c->indexer_layer[layer];
-    for (int s = 0; s < S; s++) {
-        const int pos = mr ? mr[s].pos : pos_base + s;
-        if (pos < 0 || (size_t)pos >= rows) {
-            fprintf(stderr, "[kolibri1] query position %d exceeds KV cache capacity %zu\n", pos, rows);
-            exit(1);
-        }
-        void *K = mr ? mr[s].seq->K[source] : m->K[source];
-        if (!K) {
-            fprintf(stderr, "[kolibri1] layer %d has no K/V cache for source layer %d\n", layer, source);
-            exit(1);
-        }
-        memcpy(route_q, query + (int64_t)s * H * hd,
-               (size_t)route_heads * hd * sizeof(*route_q));
-        kolibri1_round_nvfp4(route_q, (size_t)route_heads * hd);
+    for (int s = 0; s < S; ++s)
+        query_positions[s] = mr ? mr[s].pos : pos_base + s;
 
-        int32_t *pool = m->kolibri_pool_pos + (size_t)s * pool_stride;
-        size_t *pool_count = &m->kolibri_pool_count[s];
-        if (is_indexer) {
-            *pool_count = 0;
-            if ((size_t)pos + 1 > block_limit) {
-                const size_t n_blocks = ((size_t)pos + 1) / block_size;
-                memset(block_eligible, 0, block_slots);
-                for (size_t b = 0; b < n_blocks; b++) {
-                    block_eligible[b] = 1;
-                    const size_t start = b * block_size;
-                    for (int d = 0; d < hd; d++) key[d] = 0.0f;
-                    for (size_t t = start; t < start + block_size; t++) {
-                        const int64_t off = q36_kv_at(m, source, 0, (int)t);
-                        for (int d = 0; d < hd; d++) key[d] += q36_kv_read(K, off + d);
-                    }
-                    for (int d = 0; d < hd; d++) key[d] /= (float)block_size;
-                    kolibri1_round_nvfp4(key, (size_t)hd);
-                    block_scores[b] = kolibri1_route_score(
-                        route_q, key, (size_t)route_heads, (size_t)hd);
-                }
-                const size_t n_chosen = kolibri1_select_topk(
-                    block_scores, block_eligible, n_blocks,
-                    (size_t)c->indexer_candidate_blocks, chosen);
-                *pool_count = n_chosen;
-                for (size_t j = 0; j < n_chosen; j++) pool[j] = chosen[j];
-            } else {
-                *pool_count = SIZE_MAX;
-            }
-            m->kolibri_pool_ready[s] = 1;
-        } else if (!m->kolibri_pool_ready[s]) {
-            fprintf(stderr, "[kolibri1] layer %d reuses an indexer pool that was not built in this forward\n", layer);
-            exit(1);
-        }
-
-        kolibri1_candidate_mask(eligible, (size_t)pos, block_size, pool, *pool_count);
-        for (int t = 0; t <= pos; t++) {
-            if (!eligible[t]) continue;
-            const int64_t off = q36_kv_at(m, source, 0, t);
-            for (int d = 0; d < hd; d++) key[d] = q36_kv_read(K, off + d);
-            scores[t] = kolibri1_route_score(route_q, key, (size_t)route_heads, (size_t)hd);
-        }
-        int32_t *row_positions = positions + (size_t)s * list_stride;
-        counts[s] = kolibri1_build_sparse_positions(
-            scores, eligible, (size_t)pos, (size_t)c->indexer_topk, chosen, row_positions);
+    Kolibri1KvReader reader = {m, q36_kv_source(c, layer)};
+    const Kolibri1RouteConfig route = {
+        .rows = rows,
+        .pool_stride = m->kolibri_pool_stride,
+        .query_heads = c->q_heads,
+        .kv_heads = c->kv_heads,
+        .head_dim = c->head_dim,
+        .topk = c->indexer_topk,
+        .block_size = c->indexer_block_size,
+        .candidate_blocks = c->indexer_candidate_blocks,
+        .layer = layer,
+        .is_indexer = c->indexer_layer && c->indexer_layer[layer],
+        .pool_positions = m->kolibri_pool_pos,
+        .pool_counts = m->kolibri_pool_count,
+        .pool_ready = m->kolibri_pool_ready,
+        .read_key = kolibri1_read_route_key,
+        .read_key_context = &reader,
+    };
+    char error[256];
+    int32_t *positions = NULL;
+    size_t *counts = NULL;
+    size_t stride = 0;
+    const int ok = kolibri1_sparse_route(&route, query, S, query_positions,
+                                         &positions, &counts, &stride,
+                                         error, sizeof(error));
+    free(query_positions);
+    if (!ok) {
+        fprintf(stderr, "[kolibri1] sparse routing failed at layer %d: %s\n",
+                layer, error[0] ? error : "unknown error");
+        exit(1);
     }
-
-    free(eligible); free(scores); free(route_q); free(key);
-    free(block_scores); free(block_eligible); free(chosen);
     m->kolibri_sparse_pos = positions;
     m->kolibri_sparse_count = counts;
-    m->kolibri_sparse_stride = list_stride;
+    m->kolibri_sparse_stride = stride;
     return positions;
 }
 

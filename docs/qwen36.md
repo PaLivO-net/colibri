@@ -46,7 +46,9 @@ and drives it over the serve protocol — `coli web` and
 The qwen36 engine accepts Kolibri-1.1 GGUFs through `coli import`. Its CPU
 forward implements shared K/V caches, sliding-window layers, the dense prefix,
 post-branch norms, NVFP4-rounded K/V and sparse indexer routing with sink and
-recent-token attention. With a CUDA/HIP build, an initialized CUDA tier and a
+recent-token attention. The routing algorithm and its KV-reader interface live
+in the standalone `kolibri1.c` module; `qwen36.c` supplies the model-cache
+adapter. With a CUDA/HIP build, an initialized CUDA tier and a
 backend exporting the new operation, the selected-key GQA attention core can
 run on the GPU; route scoring, block-pool selection and KV gathering remain on
 the CPU. Older backend DLLs and failed/unavailable GPU calls fall back to CPU

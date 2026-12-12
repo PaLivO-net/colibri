@@ -5,6 +5,32 @@
 #include <stddef.h>
 #include <stdint.h>
 
+typedef int (*Kolibri1ReadKey)(void *context, int row, int position, float *key,
+                               size_t head_dim);
+
+typedef struct {
+    size_t rows;
+    size_t pool_stride;
+    int query_heads;
+    int kv_heads;
+    int head_dim;
+    int topk;
+    int block_size;
+    int candidate_blocks;
+    int layer;
+    int is_indexer;
+    int32_t *pool_positions;
+    size_t *pool_counts;
+    uint8_t *pool_ready;
+    Kolibri1ReadKey read_key;
+    void *read_key_context;
+} Kolibri1RouteConfig;
+
+int kolibri1_sparse_route(const Kolibri1RouteConfig *config, const float *query,
+                          int rows, const int *query_positions,
+                          int32_t **selected_positions, size_t **selected_counts,
+                          size_t *selected_stride, char *error, size_t error_cap);
+
 static inline float kolibri1_e4m3_value(uint8_t code) {
     const unsigned e = (code >> 3) & 0x0f;
     const unsigned m = code & 0x07;

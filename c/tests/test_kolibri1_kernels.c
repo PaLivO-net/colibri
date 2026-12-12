@@ -4,6 +4,93 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    size_t rows;
+} TestKv;
+
+static int test_read_key(void *context, int row, int position, float *key,
+                         size_t head_dim) {
+    const TestKv *kv = context;
+    if ((size_t)row >= kv->rows || position < 0 || head_dim != 16) return 0;
+    memset(key, 0, head_dim * sizeof(*key));
+    if (position >= 8 && position < 12)
+        key[0] = (float)(position - 6);
+    else if (position >= 16 && position < 20)
+        key[0] = (float)(position - 10);
+    return 1;
+}
+
+static void test_sparse_route_builds_and_reuses_per_row_pools(void) {
+    enum { ROWS = 2, CACHE = 256, POOL_STRIDE = 2, QUERY_SIZE = 16 };
+    TestKv kv = {.rows = ROWS};
+    int32_t pool_positions[ROWS * POOL_STRIDE] = {0};
+    size_t pool_counts[ROWS] = {0};
+    uint8_t pool_ready[ROWS] = {0};
+    const int query_positions[ROWS] = {200, 199};
+    float query[ROWS * QUERY_SIZE] = {0};
+    query[0] = query[QUERY_SIZE] = 1.0f;
+    Kolibri1RouteConfig config = {
+        .rows = CACHE,
+        .pool_stride = POOL_STRIDE,
+        .query_heads = 1,
+        .kv_heads = 1,
+        .head_dim = QUERY_SIZE,
+        .topk = 2,
+        .block_size = 4,
+        .candidate_blocks = POOL_STRIDE,
+        .layer = 3,
+        .is_indexer = 1,
+        .pool_positions = pool_positions,
+        .pool_counts = pool_counts,
+        .pool_ready = pool_ready,
+        .read_key = test_read_key,
+        .read_key_context = &kv,
+    };
+    int32_t *positions = NULL;
+    size_t *counts = NULL;
+    size_t stride = 0;
+    char error[128];
+
+    assert(kolibri1_sparse_route(&config, query, ROWS, query_positions,
+                                 &positions, &counts, &stride,
+                                 error, sizeof(error)));
+    assert(error[0] == '\0');
+    assert(pool_ready[0] && pool_ready[1]);
+    assert(pool_counts[0] == POOL_STRIDE && pool_counts[1] == POOL_STRIDE);
+    assert(pool_positions[0] == 4 && pool_positions[1] == 2);
+    assert(pool_positions[2] == 4 && pool_positions[3] == 2);
+    for (int row = 0; row < ROWS; ++row) {
+        const int expected_recent_start = query_positions[row] - 127;
+        assert(counts[row] == 138);
+        assert(positions[(size_t)row * stride] == 0);
+        assert(positions[(size_t)row * stride + 8] == 18);
+        assert(positions[(size_t)row * stride + 9] == 19);
+        assert(positions[(size_t)row * stride + 10] == expected_recent_start);
+        assert(positions[(size_t)row * stride + counts[row] - 1] == query_positions[row]);
+    }
+    free(positions);
+    free(counts);
+
+    config.is_indexer = 0;
+    positions = NULL;
+    counts = NULL;
+    assert(kolibri1_sparse_route(&config, query, ROWS, query_positions,
+                                 &positions, &counts, &stride,
+                                 error, sizeof(error)));
+    assert(counts[0] == 138 && counts[1] == 138);
+    free(positions);
+    free(counts);
+
+    const int invalid_position[ROWS] = {CACHE, 199};
+    assert(!kolibri1_sparse_route(&config, query, ROWS, invalid_position,
+                                  &positions, &counts, &stride,
+                                  error, sizeof(error)));
+    assert(positions == NULL && counts == NULL && stride == 0);
+    assert(strstr(error, "exceeds KV cache capacity") != NULL);
+}
 
 static void test_nvfp4_rounding(void) {
     float x[16] = {0};
@@ -97,6 +184,7 @@ static void test_route_score_and_candidate_blocks(void) {
 }
 
 int main(void) {
+    test_sparse_route_builds_and_reuses_per_row_pools();
     test_nvfp4_rounding();
     test_topk_is_stable_and_respects_candidates();
     test_sparse_positions_keep_sink_recent_and_routed_keys();
