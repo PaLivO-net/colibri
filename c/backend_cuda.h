@@ -261,6 +261,7 @@ COLI_CUDA_DLLEXPORT int coli_cuda_vision_attention(int device, float *out, const
 COLI_CUDA_DLLEXPORT int coli_cuda_kolibri_attention(int device, float *out,
         const float *q, const float *k, const float *v, const int32_t *counts,
         int S, int H, int KVH, int D, int max_positions, float scale);
+/* This backend provides the operation; the device and call can still fail. */
 int coli_cuda_kolibri_attention_available(void);
 
 /* A vision tower's matrix (the Qwen family's, qwen38_vision.h): y [S][O] = x [S][I] w^T, w [O][I], all

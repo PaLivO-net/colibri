@@ -32,6 +32,10 @@ static void reference(float *out, const float *q, const float *k, const float *v
 }
 
 int main() {
+    if (!coli_cuda_kolibri_attention_available()) {
+        std::fprintf(stderr, "Kolibri CUDA sparse attention operation unavailable\n");
+        return 1;
+    }
     if (coli_cuda_available_device_count() < 1) {
         std::puts("Kolibri CUDA sparse attention: skipped (no device)");
         return 0;

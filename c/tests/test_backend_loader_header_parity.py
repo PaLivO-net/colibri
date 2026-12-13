@@ -68,6 +68,12 @@ class LoaderHeaderParityTest(unittest.TestCase):
         self.assertEqual(stale, [], "NOT_FORWARDED names no longer in header: %s"
                          % stale)
 
+    def test_kolibri_availability_exists_in_direct_backend_and_loader(self):
+        symbol = "coli_cuda_kolibri_attention_available"
+        backend = (HERE / "backend_cuda.cu").read_text(encoding="utf-8")
+        self.assertRegex(backend, r'extern\s+"C"\s+int\s+' + symbol + r'\s*\(void\)\s*\{')
+        self.assertIn(symbol, loader_defined())
+
 
 if __name__ == "__main__":
     unittest.main()

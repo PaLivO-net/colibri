@@ -2821,6 +2821,10 @@ __global__ static void kolibri_sparse_attn_k(const float *__restrict__ q,
     if (d < D) out[((size_t)s * H + h) * D + d] = sum_exp > 0.0f ? acc / sum_exp : 0.0f;
 }
 
+extern "C" int coli_cuda_kolibri_attention_available(void) {
+    return 1;
+}
+
 extern "C" int coli_cuda_kolibri_attention(int device, float *out, const float *q,
         const float *k, const float *v, const int32_t *counts,
         int S, int H, int KVH, int D, int max_positions, float scale) {
