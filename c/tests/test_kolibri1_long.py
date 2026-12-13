@@ -28,6 +28,7 @@ class LongTestRunnerTest(unittest.TestCase):
         self.kernel = long_test.KERNEL_MARKER
         self.gpu_marker = long_test.GPU_MARKER
         self.gpu_streaming = True
+        self.prefill_marker = ""
         self.cpu_called = False
         self.gpu_called = False
 
@@ -57,7 +58,7 @@ class LongTestRunnerTest(unittest.TestCase):
                         "4.00 MB/expert, copied as they pass\n"
                         "[qtier] resident 1/100 experts | uploads 4 | miss(CPU) 1 | q_skips 0\n"
                     )
-                return f"[enc] prompt tokens: {tokens}\n{self.gpu_marker}{tier_log}"
+                return f"[enc] prompt tokens: {tokens}\n{self.gpu_marker}{tier_log}{self.prefill_marker}"
             return f"[enc] prompt tokens: {tokens}\n"
         return ""
 
@@ -88,6 +89,17 @@ class LongTestRunnerTest(unittest.TestCase):
         self.gpu_streaming = False
         with self.assertRaisesRegex(RuntimeError, "expert streaming was not active"):
             self.run_main("cuda")
+
+    def test_requested_cpu_prefill_must_be_observed(self):
+        with mock.patch.dict(long_test.os.environ, {"Q36_KOLIBRI_CPU_PREFILL": "1"}):
+            with self.assertRaisesRegex(RuntimeError, "batched CPU prefill was not observed"):
+                self.run_main("cuda")
+
+    def test_requested_cpu_prefill_with_marker_passes(self):
+        self.prefill_marker = "Kolibri experimental prefill: batched CPU experts"
+        with mock.patch.dict(long_test.os.environ, {"Q36_KOLIBRI_CPU_PREFILL": "1"}):
+            output = self.run_main("cuda")
+        self.assertIn("streamed experts uploaded: 4", output)
 
     def test_skipped_gpu_kernel_fails_before_inference(self):
         self.kernel = "Kolibri CUDA sparse attention: skipped (no device)"

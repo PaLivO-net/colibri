@@ -14,6 +14,7 @@ int main(void) {
     }
     assert(coli_env_find("COLI_IMG_BITS")->engines == CE_QWENIMAGE);
     assert(coli_env_find("QWEN36_QPACK")->engines == CE_QWEN);
+    assert(coli_env_find("Q36_KOLIBRI_CPU_PREFILL")->engines == CE_QWEN);
     assert(coli_env_is_ours("QWENIMAGE_PRF"));
     assert(coli_env_find("V41_DSPARK")->engines == CE_DSV41);
     assert(coli_env_find("V41_READ_DEPTH")->engines == CE_DSV41);

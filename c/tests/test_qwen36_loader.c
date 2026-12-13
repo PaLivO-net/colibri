@@ -121,8 +121,24 @@ static int kolibri_norm_names(void) {
     return 0;
 }
 
+static int kolibri_prefill_selection(void) {
+    CHECK(setenv("Q36_KOLIBRI_CPU_PREFILL", "1", 1) == 0);
+    CHECK(kolibri_cpu_prefill(1, 1, 1, 64, 0));
+    CHECK(!kolibri_cpu_prefill(1, 1, 1, 63, 0));
+    CHECK(!kolibri_cpu_prefill(1, 1, 1, 64, 1));
+    CHECK(!kolibri_cpu_prefill(0, 1, 1, 64, 0));
+    CHECK(!kolibri_cpu_prefill(1, 0, 1, 64, 0));
+    CHECK(!kolibri_cpu_prefill(1, 1, 0, 64, 0));
+    CHECK(setenv("Q36_KOLIBRI_CPU_PREFILL", "0", 1) == 0);
+    CHECK(!kolibri_cpu_prefill(1, 1, 1, 64, 0));
+    CHECK(unsetenv("Q36_KOLIBRI_CPU_PREFILL") == 0);
+    CHECK(!kolibri_cpu_prefill(1, 1, 1, 64, 0));
+    return 0;
+}
+
 int main(void) {
     CHECK(kolibri_norm_names() == 0);
+    CHECK(kolibri_prefill_selection() == 0);
     const char *tmp = getenv("TMPDIR"); if (!tmp || !*tmp) tmp = ".";
     char dir[1024], path[1100];
     int n = snprintf(dir, sizeof(dir), "%s/qwen36-loader-XXXXXX", tmp);

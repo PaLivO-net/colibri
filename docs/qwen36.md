@@ -94,6 +94,18 @@ prefill can take substantial time and memory, especially for a large GGUF;
 GPU mode runs it twice. The script prints the directory containing its prompt,
 logits and logs; the logs can be inspected while it runs.
 
+For Kolibri GGUFs, `Q36_KOLIBRI_CPU_PREFILL=1` enables an experimental hybrid
+path for prompt chunks of at least 64 rows: routed experts use the CPU's
+batched GGUF path and are offered to the CUDA/HIP tier while sparse attention
+can still run on the GPU. Single-token decode and speculative verification
+continue using the normal tier. This is not GPU-batched MoE and has not been
+shown to be faster on every system; compare runs on the target hardware.
+For example:
+
+```sh
+Q36_KOLIBRI_CPU_PREFILL=1 python3 c/tools/test_kolibri1_long.py /path/to/model.gguf --backend cuda
+```
+
 Tool calling is supported through the HTTP gateway using Qwen3.6's native
 `<tool_call>` / `<tool_response>` protocol. The gateway translates between
 the native format and the supported API tool representations; see the

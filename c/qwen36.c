@@ -7299,7 +7299,7 @@ static void moe_xf_run(Model *m, int layer, const float *x, int S, float *out, c
  * xf_moe_add when the layer cache holds them all at once and one at a time
  * otherwise (cap < K: holding a second would evict the first); int8 slots
  * through the int8 path, one at a time. */
-static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, const int *idx, const float *val);
+static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, const int *idx, const float *val, int offer_to_tier);
 static void qt_cpu_misses(Model *m, int layer, const float *xs, const int *idx, const float *val,
                           uint32_t mask, float *os, float *g, float *u, float *hh) {
     Cfg *c = &m->c; int D = q36_eh(c), K = c->topk, I = c->inter;
@@ -7309,7 +7309,7 @@ static void qt_cpu_misses(Model *m, int layer, const float *xs, const int *idx, 
             mi[kk] = idx[kk] >= 0 && !(mask & (1u << kk)) ? idx[kk] : -1; mv[kk] = val[kk];
             if (mi[kk] >= 0) { Slot *e = expert_hold(m, layer, mi[kk]); tier_offer_slot(m, layer, mi[kk], e); slot_release(e); }
         }
-        moe_gq_run(m, layer, xs, 1, os, mi, mv);
+        moe_gq_run(m, layer, xs, 1, os, mi, mv, 0);
         (void)g; (void)u; (void)hh;
         return;
     }
@@ -7750,7 +7750,7 @@ static int moe_gq_par_on(void) {
     if (on < 0) { const char *e = getenv("MOE_GQ_PAR"); on = !(e && *e == '0'); }
     return on;
 }
-static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, const int *idx, const float *val) {
+static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, const int *idx, const float *val, int offer_to_tier) {
     Cfg *c = &m->c; const int D = q36_eh(c), K = c->topk, I = c->inter, E = c->n_experts;
     const GqExp *gx = &m->gqx[layer];
     static int nodec = -1; if (nodec < 0) { const char *e = getenv("GQ_NODECODE"); nodec = e && *e == '1'; }
@@ -7788,6 +7788,10 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
         int n = cnt[e + 1] - cnt[e]; if (!n) continue;
         const int *tl = tok + cnt[e]; const float *wl = wt + cnt[e];
         ColiExpertView ev; q36_gq_expert_acquire(&store, layer, e, &ev);   /* leased: the lookahead's PILOT loads may not evict it mid-matmul */
+        if (offer_to_tier) {
+            if (qt_note_wanted(layer, e)) tier_offer_slot(m, layer, e, ev.lease);
+            else qt_note_heat(layer, e);
+        }
         const uint8_t *wg = ev.gate.data, *wu = ev.up.data, *wd = ev.down.data;
         /* the expert's loops past its matmuls over the threads too (MOE_GQ_PAR, on): its rows' gather, the
          * activation and the sum. A prompt's team waited on them, an expert at a time: a quarter of a Coder
@@ -7851,6 +7855,11 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
 #ifdef COLI_CUDA
 static int q36cc_skip_tier_scan(Model *m);
 #endif
+static int kolibri_cpu_prefill(int kolibri, int gguf, int tier, int rows, int rowwise) {
+    const char *e = getenv("Q36_KOLIBRI_CPU_PREFILL");
+    return kolibri && gguf && tier && rows >= 64 && !rowwise && e && !strcmp(e, "1");
+}
+
 static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out,
                    const float *logits_in, int routed_only) {
     /* D: the experts' width, the rows of x and out (Muse Spark's latent, hidden otherwise) */
@@ -7889,7 +7898,16 @@ static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out,
     /* Muse Spark's prompt rows go to the CPU's batched path (each expert read once for every row
      * routed to it): the CUDA chain's frame does not run its experts, and the tier's host step
      * takes a token at a time */
-    const int qt_rows = qt_ready() && qt_experts_on() && !(c->muse && S >= 16);
+    const int tier = qt_ready() && qt_experts_on();
+    const int cpu_prefill = kolibri_cpu_prefill(c->kolibri, g_gguf, tier && !vkt_ready(), S, g_q36_rowwise);
+    if (cpu_prefill) {
+        static int noted = 0;
+        if (!noted) {
+            fprintf(stderr, "[qwen36] Kolibri experimental prefill: batched CPU experts, offered to CUDA tier\n");
+            noted = 1;
+        }
+    }
+    const int qt_rows = tier && !(c->muse && S >= 16) && !cpu_prefill;
     int use_gq = g_gguf && !vkt_ready() && !qt_rows;   /* the device tiers take a GGUF's experts */
     int use_qq = !use_gq && qq_active();
     int use_qt = !use_gq && !use_qq && qt_rows;   /* a trunk-only tier leaves the experts to the paths below */
@@ -8142,7 +8160,7 @@ static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out,
     if (rp_cnt) { qt_replan(layer, rp_cnt, prefill_replan_cap()); free(rp_cnt); }   /* this layer's swaps upload while the next layers compute */
     if (use_xf) { moe_xf_run(m, layer, x, S, out, xidx, xval); free(xidx); free(xval); }
     if (use_vk) { moe_vk_run(m, l, layer, x, S, out, xidx, xval, routed_only); free(xidx); free(xval); }
-    if (use_gq) { moe_gq_run(m, layer, x, S, out, xidx, xval); free(xidx); free(xval); }
+    if (use_gq) { moe_gq_run(m, layer, x, S, out, xidx, xval, cpu_prefill); free(xidx); free(xval); }
     /* The CUDA tier keeps its per-token shared block above because it overlaps
      * resident GPU experts, and the Vulkan tier computes it inside moe_vk_run while
      * its batch runs.  CPU prefill instead traverses each shared matrix once per

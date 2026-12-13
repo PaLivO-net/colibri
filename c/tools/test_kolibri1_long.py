@@ -159,6 +159,9 @@ def main():
         check_prompt_count(gpu_log, tokens)
         if GPU_MARKER not in gpu_log:
             raise RuntimeError("GPU sparse attention was not observed; CPU fallback is not a GPU pass")
+        if (env.get("Q36_KOLIBRI_CPU_PREFILL") == "1" and
+                "Kolibri experimental prefill: batched CPU experts" not in gpu_log):
+            raise RuntimeError("requested batched CPU prefill was not observed; see gpu.log")
         if ("[qtier] CUDA VRAM expert tier active:" not in gpu_log or
                 "copied as they pass" not in gpu_log):
             raise RuntimeError("CUDA expert streaming was not active; see gpu.log")
