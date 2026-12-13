@@ -10826,8 +10826,10 @@ static void q36_spec_report(const Q36Spec *sp, const char *scope) {
 }
 
 static Q36Spec g_q36_run_spec;   /* generate()'s, reported by main() */
+static int serve_eos_ids(int *ids, int cap);
 
-static void generate(Model *m, const int *prompt, int np, int n_new, int *out) {
+static int generate(Model *m, const int *prompt, int np, int n_new, int *out,
+                    int stop_on_eos) {
     Cfg *c = &m->c;
     /* Same ceiling serve_one() enforces. Past max_position_embeddings the RoPE
      * positions leave the range the model was trained on, so this is a
@@ -10848,6 +10850,8 @@ static void generate(Model *m, const int *prompt, int np, int n_new, int *out) {
     float *logit = step(m, prompt, np, 0);
     qt_stats_mark();   /* [qtier] stats also report the hit rate from here on */
     int len = np;
+    int eos_ids[Q36_MAX_EOS + 4];
+    int n_eos = stop_on_eos ? serve_eos_ids(eos_ids, Q36_MAX_EOS + 4) : 0;
     Q36Spec *sp = &g_q36_run_spec;
     q36_spec_begin(m, sp, prompt, np);   /* COLI_LOOKUP=1: drafts, every token still the argmax below */
     for (int s = 0; s < n_new; s++) {
@@ -10855,6 +10859,9 @@ static void generate(Model *m, const int *prompt, int np, int n_new, int *out) {
         int best = 0; float bv = logit[0];
         for (int i = 1; i < c->vocab; i++) if (logit[i] > bv) { bv = logit[i]; best = i; }
         if (s == 0 && g_ttft < 0) g_ttft = now_s() - g_gen_t0;   /* record TTFT */
+        int is_eos = 0;
+        for (int e = 0; e < n_eos; e++) if (best == eos_ids[e]) { is_eos = 1; break; }
+        if (is_eos) { free(logit); break; }
         if (g_stream) { stream_token(best); fflush(stdout); }
         if (s == n_new - 1) { free(logit); out[len++] = best; break; }
         free(logit); out[len++] = best;
@@ -10866,6 +10873,7 @@ static void generate(Model *m, const int *prompt, int np, int n_new, int *out) {
 #ifdef COLI_CUDA
     if (owned) q36cc_end_request(owned);
 #endif
+    return len - np;
 }
 
 static int tf_nll(Model *m, const int *full, int nfull, int np, double *nll_out) {
@@ -13668,7 +13676,13 @@ int main(int argc, char **argv) {
     }
     double t = now_s();
     if (is_ref) { g_q36_oracle = full; g_q36_oracle_n = nfull; }   /* COLI_LOOKUP_FORCE */
-    generate(&m, prompt, np, n_new, out);
+    const char *stop_eos = getenv("Q36_STOP_EOS");
+    if (stop_eos && strcmp(stop_eos, "0") && strcmp(stop_eos, "1")) {
+        fprintf(stderr, "Q36_STOP_EOS must be 0 or 1\n");
+        return 1;
+    }
+    const int stop_on_eos = !is_ref && (stop_eos ? *stop_eos == '1' : m.c.kolibri);
+    n_new = generate(&m, prompt, np, n_new, out, stop_on_eos);
     double dt = now_s() - t;
 
     /* DUMP=<path>: the rows went out as they were sampled (dump_logits); say how many */

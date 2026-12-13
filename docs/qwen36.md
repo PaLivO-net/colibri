@@ -57,6 +57,11 @@ attention. The full CUDA layer chain, Vulkan and Metal sparse attention are
 not implemented, so those dense chains remain disabled for Kolibri rather than
 silently bypassing sparse attention.
 
+For Kolibri text-prompt runs, generation stops at the model's end-of-turn
+token or `N_NEW`, whichever comes first. Set `Q36_STOP_EOS=0` to keep generating
+to the limit, or `Q36_STOP_EOS=1` to enable this behavior for other models.
+Reference-token runs are unaffected.
+
 Run the CPU smoke test with a local GGUF using
 `bash c/tools/test_kolibri1.sh /path/to/model.gguf`. On Windows, use an MSYS2
 UCRT64 shell with the MinGW-w64 GCC, `make`, and Python 3 installed; the script
