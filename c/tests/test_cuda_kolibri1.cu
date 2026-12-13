@@ -66,7 +66,7 @@ int main() {
         return 1;
     }
     for (size_t i = 0; i < got.size(); ++i) {
-        if (std::fabs(got[i] - expected[i]) > 2e-5f) {
+        if (!std::isfinite(got[i]) || std::fabs(got[i] - expected[i]) > 2e-5f) {
             std::fprintf(stderr, "Kolibri sparse attention mismatch at %zu: %.8g vs %.8g\n",
                          i, got[i], expected[i]);
             return 1;

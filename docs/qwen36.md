@@ -67,6 +67,31 @@ Run the CPU smoke test with a local GGUF using
 UCRT64 shell with the MinGW-w64 GCC, `make`, and Python 3 installed; the script
 builds the `.exe` targets and runs the same CPU test there.
 
+For a longer-context test on Linux or WSL, from the repository root run:
+
+```sh
+python3 c/tools/test_kolibri1_long.py /path/to/model.gguf
+```
+
+For NVIDIA CUDA or AMD HIP, respectively, use `--backend cuda` or
+`--backend hip` on the same command. Install a matching GPU driver and CUDA
+or HIP compiler first. The GPU mode first checks sparse attention against the
+CPU reference on the device, then runs the same long prompt on the CPU and GPU.
+It fails if the kernel test is skipped or the model never reports a successful
+GPU sparse-attention call; that report proves at least one call ran on the GPU,
+not that every call did. Routing and the test's experts remain on the CPU.
+The first-token comparison is informational, not a numerical equivalence test.
+
+The generated prompt has at least 640 measured tokens by default; adjust with
+`--min-tokens 1024`. The report shows whether the sliding-window and
+block-pool thresholds were crossed, and whether there were enough positions to
+potentially exceed the routing top-k. A selected block pool can still limit
+the actual number of candidates. These are execution smoke tests, not a
+comparison of full-model output with a reference implementation. A long
+prefill can take substantial time and memory, especially for a large GGUF;
+GPU mode runs it twice. The script prints the directory containing its prompt,
+logits and logs; the logs can be inspected while it runs.
+
 Tool calling is supported through the HTTP gateway using Qwen3.6's native
 `<tool_call>` / `<tool_response>` protocol. The gateway translates between
 the native format and the supported API tool representations; see the
