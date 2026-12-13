@@ -1348,21 +1348,12 @@ fail_storage:
 }
 
 int qt_ready(void){ return G.on; }
+int qt_primary_device(void){ return G.on && G.ndev > 0 ? G.dev[0] : -1; }
 int qt_vision_matmul(float *y, const float *x, const float *w, int rows, int in, int out){
     return G.on && G.ndev > 0 && coli_cuda_vision_linear(G.dev[0], y, x, w, rows, in, out);
 }
 int qt_vision_attention(float *out, const float *qkv, int n, int heads, int D, float scale){
     return G.on && G.ndev > 0 && coli_cuda_vision_attention(G.dev[0], out, qkv, n, heads, D, scale);
-}
-int qt_kolibri_attention(float *out, const float *q, const float *k, const float *v,
-                          const int32_t *counts, int S, int H, int KVH, int D,
-                          int max_positions, float scale) {
-    return G.on && G.ndev > 0 &&
-           coli_cuda_kolibri_attention(G.dev[0], out, q, k, v, counts, S, H, KVH, D,
-                                       max_positions, scale);
-}
-int qt_kolibri_attention_available(void) {
-    return G.on && G.ndev > 0 && coli_cuda_kolibri_attention_available();
 }
 int qt_vision_blocks(float *x, int n, int heads, int D, int inter, float eps, const float *cos_t, const float *sin_t,
                      const float *const *mats, int count){

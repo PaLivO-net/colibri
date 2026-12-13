@@ -78,6 +78,7 @@ static int qwen36_max_ctx(void) {
 #include "omp_tune.h"
 #include "kv_prefix.h"
 #include "kolibri1.h"
+#include "kolibri1_gpu.h"
 #include "spec_draft.h" /* prompt-lookup drafts and the gate that decides when they pay (COLI_LOOKUP=1) */
 #include "pin_pool.h"   /* riuso del prefisso tra turni (shared) */
 #include "decode_batch.h" /* ColiSubmit + coli_submit_ext: le chiavi key=value di SUBMIT */
@@ -6930,7 +6931,7 @@ static int32_t *kolibri1_sparse_positions(Model *m, int layer, const float *quer
 
 static int kolibri1_cuda_attention(Model *m, int source, const float *query,
                                    int S, int pos_base, float *ctx) {
-    if (!qt_ready() || !qt_kolibri_attention_available()) return 0;
+    if (!kolibri1_gpu_available()) return 0;
     const int H = m->c.q_heads, KV = m->c.kv_heads, hd = m->c.head_dim;
     const int batch_rows = 32;
     const Q36Row *mr = m->mux_rows;
@@ -6981,7 +6982,7 @@ static int kolibri1_cuda_attention(Model *m, int source, const float *query,
                 }
             }
         }
-        const int ok = packed_ok && qt_kolibri_attention(
+        const int ok = packed_ok && kolibri1_gpu_attention(
             ctx + (int64_t)base * H * hd,
             query + (int64_t)base * H * hd, keys, values, counts,
             rows, H, KV, hd, (int)max_positions, 1.0f / sqrtf((float)hd));

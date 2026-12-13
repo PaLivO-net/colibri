@@ -1701,7 +1701,9 @@ qwen36_tier.o: qwen36_tier.c .build-config
 	$(CC) $(CFLAGS) -c qwen36_tier.c -o $@
 kolibri1.o: kolibri1.c kolibri1.h .build-config
 	$(CC) $(QWEN36_CFLAGS) -c kolibri1.c -o $@
-KOLIBRI1_OBJ = kolibri1.o
+kolibri1_gpu.o: kolibri1_gpu.c kolibri1_gpu.h qwen36_tier.h backend_cuda.h .build-config
+	$(CC) $(QWEN36_CFLAGS) -c kolibri1_gpu.c -o $@
+KOLIBRI1_OBJ = kolibri1.o kolibri1_gpu.o
 # On Windows, EXE=.exe.  Keep a bare qwen36 target so GNU make does not
 # fall through to its implicit %: %.c rule and compile qwen36.c alone.
 ifneq ($(EXE),)
@@ -3299,6 +3301,7 @@ SEGMENT_ENGINE_OBJS = \
 	$(SEGMENT_BUILD_DIR)/kimi.o \
 	$(SEGMENT_BUILD_DIR)/olmoe.o \
 	$(SEGMENT_BUILD_DIR)/kolibri1.o \
+	$(SEGMENT_BUILD_DIR)/kolibri1_gpu.o \
 	$(SEGMENT_BUILD_DIR)/qwen36.o \
 	$(SEGMENT_BUILD_DIR)/qwen38.o
 SEGMENT_V4_UNITS = $(filter-out COLI_V4_UNIT_PROMPT \
@@ -3335,6 +3338,9 @@ $(SEGMENT_BUILD_DIR)/qwen36.o: qwen36.c | $(SEGMENT_BUILD_DIR)
 
 $(SEGMENT_BUILD_DIR)/kolibri1.o: kolibri1.c kolibri1.h | $(SEGMENT_BUILD_DIR)
 	$(CC) $(SEGMENT_CPU_CFLAGS) -c kolibri1.c -o $@
+
+$(SEGMENT_BUILD_DIR)/kolibri1_gpu.o: kolibri1_gpu.c kolibri1_gpu.h qwen36_tier.h backend_cuda.h | $(SEGMENT_BUILD_DIR)
+	$(CC) $(SEGMENT_CPU_CFLAGS) -c kolibri1_gpu.c -o $@
 
 $(SEGMENT_BUILD_DIR)/qwen38.o: qwen38.c | $(SEGMENT_BUILD_DIR)
 	$(CC) $(SEGMENT_CPU_CFLAGS) -DQWEN38_NO_MAIN -c qwen38.c -o $@
@@ -4176,7 +4182,7 @@ AUTODEP_OWN_FLAGS = bench_cuda_resident_batch bench_load_tq_peak_rss \
 ENGINE_RULES := $(foreach n,$(RULE_NAMES),$(if $(findstring /,$(n)),,$(if $(wildcard $(n).c),$(n))))
 AUTODEP_TESTS := $(patsubst tests/%,%,$(filter tests/%,$(RULE_NAMES)))
 AUTODEP_OBJS      = backend_vulkan.o vk_tier.o vk_chain.o backend_loader.o backend_xdna.o qwen36_tier.o \
-	kolibri1.o \
+	kolibri1.o kolibri1_gpu.o \
 	tests/backend_xdna_lane.o tests/edge_runtime.o tests/edge_runtime_nocuda.o \
 	tests/segment_runtime.o tests/segment_runtime_nocuda.o \
 	tests/segment_conformance_fixtures.o tests/deepseek_v4_native_quant.o \
