@@ -57,6 +57,11 @@ attention. The full CUDA layer chain, Vulkan and Metal sparse attention are
 not implemented, so those dense chains remain disabled for Kolibri rather than
 silently bypassing sparse attention.
 
+Run the CPU smoke test with a local GGUF using
+`bash c/tools/test_kolibri1.sh /path/to/model.gguf`. On Windows, use an MSYS2
+UCRT64 shell with the MinGW-w64 GCC, `make`, and Python 3 installed; the script
+builds the `.exe` targets and runs the same CPU test there.
+
 Tool calling is supported through the HTTP gateway using Qwen3.6's native
 `<tool_call>` / `<tool_response>` protocol. The gateway translates between
 the native format and the supported API tool representations; see the
