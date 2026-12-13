@@ -3158,8 +3158,8 @@ static const char *gg_name(const char *hf, char *out, size_t cap) {
     static const struct { const char *hf, *gg; } lay[] = {
         { "input_layernorm.weight", "attn_norm.weight" },
         { "post_attention_layernorm.weight", "post_attention_norm.weight" },
-        { "attn_post_norm.weight", "attn_post_norm.weight" },
-        { "ffn_post_norm.weight", "ffn_post_norm.weight" },
+        { "attn_post_norm.weight", "post_attention_norm.weight" },
+        { "ffn_post_norm.weight", "post_ffw_norm.weight" },
         { "mlp.gate.weight", "ffn_gate_inp.weight" },
         { "mlp.gate.e_score_correction_bias", "exp_probs_b.bias" },
         { "self_attn.q_norm.weight", "attn_q_norm.weight" },

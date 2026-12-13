@@ -109,7 +109,20 @@ static int exercise(const char *dir, int h, int in, int planar) {
     return 0;
 }
 
+static int kolibri_norm_names(void) {
+    char name[256];
+    g_gguf_plain = 1;
+    const char *attn = gg_name("model.layers.0.attn_post_norm.weight", name, sizeof(name));
+    CHECK(attn != NULL && strcmp(attn, "blk.0.post_attention_norm.weight") == 0);
+    const char *ffn = gg_name("model.layers.49.ffn_post_norm.weight", name, sizeof(name));
+    CHECK(ffn != NULL && strcmp(ffn, "blk.49.post_ffw_norm.weight") == 0);
+    const char *pre_ffn = gg_name("model.layers.0.post_attention_layernorm.weight", name, sizeof(name));
+    CHECK(pre_ffn != NULL && strcmp(pre_ffn, "blk.0.ffn_norm.weight") == 0);
+    return 0;
+}
+
 int main(void) {
+    CHECK(kolibri_norm_names() == 0);
     const char *tmp = getenv("TMPDIR"); if (!tmp || !*tmp) tmp = ".";
     char dir[1024], path[1100];
     int n = snprintf(dir, sizeof(dir), "%s/qwen36-loader-XXXXXX", tmp);
