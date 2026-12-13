@@ -27,6 +27,7 @@ class LongTestRunnerTest(unittest.TestCase):
         self.artifacts.mkdir()
         self.kernel = long_test.KERNEL_MARKER
         self.gpu_marker = long_test.GPU_MARKER
+        self.gpu_streaming = True
         self.cpu_called = False
         self.gpu_called = False
 
@@ -48,8 +49,16 @@ class LongTestRunnerTest(unittest.TestCase):
             with Path(env["DUMP"]).open("wb") as f:
                 array("f", [0.0, 1.0, -1.0]).tofile(f)
             tokens = len((self.artifacts / "prompt.txt").read_text().split())
-            return f"[enc] prompt tokens: {tokens}\n" + (
-                self.gpu_marker if log.name == "gpu.log" else "")
+            if log.name == "gpu.log":
+                tier_log = ""
+                if self.gpu_streaming:
+                    tier_log = (
+                        "\n[qtier] CUDA VRAM expert tier active: 1 device(s), "
+                        "4.00 MB/expert, copied as they pass\n"
+                        "[qtier] resident 1/100 experts | uploads 4 | miss(CPU) 1 | q_skips 0\n"
+                    )
+                return f"[enc] prompt tokens: {tokens}\n{self.gpu_marker}{tier_log}"
+            return f"[enc] prompt tokens: {tokens}\n"
         return ""
 
     def run_main(self, backend):
@@ -73,7 +82,12 @@ class LongTestRunnerTest(unittest.TestCase):
     def test_gpu_requires_kernel_and_actual_execution(self):
         output = self.run_main("cuda")
         self.assertTrue(self.cpu_called and self.gpu_called)
-        self.assertIn("GPU sparse attention: used at least once", output)
+        self.assertIn("GPU sparse attention: used; streamed experts uploaded: 4", output)
+
+    def test_gpu_requires_expert_streaming(self):
+        self.gpu_streaming = False
+        with self.assertRaisesRegex(RuntimeError, "expert streaming was not active"):
+            self.run_main("cuda")
 
     def test_skipped_gpu_kernel_fails_before_inference(self):
         self.kernel = "Kolibri CUDA sparse attention: skipped (no device)"

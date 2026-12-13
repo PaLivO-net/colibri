@@ -79,7 +79,9 @@ or HIP compiler first. The GPU mode first checks sparse attention against the
 CPU reference on the device, then runs the same long prompt on the CPU and GPU.
 It fails if the kernel test is skipped or the model never reports a successful
 GPU sparse-attention call; that report proves at least one call ran on the GPU,
-not that every call did. Routing and the test's experts remain on the CPU.
+not that every call did. Routing remains on the CPU, while the CUDA expert tier
+streams routed experts through VRAM as space permits; the test also verifies
+that expert uploads occurred.
 The first-token comparison is informational, not a numerical equivalence test.
 
 The generated prompt has at least 640 measured tokens by default; adjust with

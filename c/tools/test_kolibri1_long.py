@@ -98,10 +98,11 @@ def main():
     print(f"Test artifacts: {work}", flush=True)
     env = os.environ.copy()
     for key in ("GGUF_CHECK", "GGUF_IGNORE_UNUSED", "SERVE", "TOK_ONLY", "TOK",
-                "Q36_EOS", "DUMP", "OPENAI", "DUMP_LAYERS", "NOSTREAM"):
+                "Q36_EOS", "DUMP", "OPENAI", "DUMP_LAYERS", "NOSTREAM",
+                "COLI_PLACE"):
         env.pop(key, None)
     env.update({"COLI_VULKAN": "0", "COLI_METAL": "0",
-                "COLI_LOOKUP": "0", "Q36_STOP_EOS": "0"})
+                "COLI_LOOKUP": "0"})
     build = ["make", "-C", str(C_DIR), "CUDA=0", "HIP=0"]
     if args.backend == "cuda":
         build[3] = "CUDA=1"
@@ -152,14 +153,21 @@ def main():
     print(f"CPU long-context inference: OK; first generated token ID: {cpu_top}", flush=True)
 
     if args.backend != "cpu":
-        gpu_env = {**base, "COLI_CUDA": "1", "COLI_PLACE": "experts=cpu",
-                   "QT_NO_WARMSTART": "1", "DUMP": str(work / "gpu-logits.bin")}
+        gpu_env = {**base, "COLI_CUDA": "1", "QT_NO_WARMSTART": "1",
+                   "DUMP": str(work / "gpu-logits.bin")}
         gpu_log = run_logged([str(engine), "0", "4", str(prompt)], gpu_env, work / "gpu.log")
         check_prompt_count(gpu_log, tokens)
         if GPU_MARKER not in gpu_log:
             raise RuntimeError("GPU sparse attention was not observed; CPU fallback is not a GPU pass")
+        if ("[qtier] CUDA VRAM expert tier active:" not in gpu_log or
+                "copied as they pass" not in gpu_log):
+            raise RuntimeError("CUDA expert streaming was not active; see gpu.log")
+        uploads = re.search(r"\[qtier\] resident \d+/\d+ experts \| uploads (\d+)", gpu_log)
+        if not uploads or int(uploads.group(1)) < 1:
+            raise RuntimeError("CUDA expert tier reported no streamed expert uploads; see gpu.log")
         gpu_top = read_argmax(work / "gpu-logits.bin", int(config["vocab_size"]))
-        print(f"GPU sparse attention: used at least once; first token ID: {gpu_top}")
+        print(f"GPU sparse attention: used; streamed experts uploaded: {uploads.group(1)}; "
+              f"first token ID: {gpu_top}")
         print(f"CPU/GPU first token: {'same' if cpu_top == gpu_top else 'different'} "
               "(informational; a token match alone does not establish numerical equivalence)")
     print(f"Completed. Logs and prompt: {work}", flush=True)
