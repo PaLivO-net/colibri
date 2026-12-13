@@ -1,0 +1,118 @@
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+
+TOOLS = Path(__file__).resolve().parents[1] / "tools"
+sys.path.insert(0, str(TOOLS))
+try:
+    spec = importlib.util.spec_from_file_location("kolibri_benchmark", TOOLS / "benchmark_kolibri1.py")
+    benchmark = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(benchmark)
+finally:
+    sys.path.remove(str(TOOLS))
+
+
+class BenchmarkTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.model = self.root / "model.gguf"
+        self.model.touch()
+        self.artifacts = self.root / "artifacts"
+        self.artifacts.mkdir()
+        self.runs = []
+        self.kernel = benchmark.KERNEL_MARKER
+
+    def run_logged(self, command, env, log):
+        if log.name == "import.log":
+            snap = self.artifacts / "model"
+            snap.mkdir()
+            (snap / "config.json").write_text(json.dumps({
+                "model_type": "kolibri1", "max_position_embeddings": 8192,
+            }))
+        elif log.name == "gpu-kernel.log":
+            return self.kernel
+        elif log.name.startswith(("cpu-", "gpu-", "hybrid-")):
+            mode = log.name.split("-")[0]
+            self.runs.append((mode, env.copy(), log.name))
+            result = "[enc] prompt tokens: 650\n[timing] generated=4 ttft_s=2.000000 decode_s=1.500000 decode_tokens=3\n"
+            if mode != "cpu":
+                result += (f"{benchmark.GPU_MARKER}\n"
+                           "[qtier] CUDA VRAM expert tier active: 1 device(s)\n"
+                           "[qtier] resident 1/100 experts | uploads 4 | miss(CPU) 5 | q_skips 0\n"
+                           "[qtier] decode VRAM hit rate: 50.0 % (5 hits, 5 misses after the prefill)\n")
+            if mode == "hybrid":
+                result += "Kolibri experimental prefill: batched CPU experts\n"
+            return result
+        return ""
+
+    def run_main(self):
+        with mock.patch.object(sys, "argv", ["benchmark", str(self.model), "--backend", "cuda",
+                                            "--new-tokens", "4", "--repeats", "3"]), \
+             mock.patch.object(benchmark.tempfile, "mkdtemp", return_value=str(self.artifacts)), \
+             mock.patch.object(benchmark, "run_logged", side_effect=self.run_logged), \
+             mock.patch.object(benchmark, "make_prompt", return_value=650), \
+             mock.patch.dict(os.environ, {"COLI_PLACE": "experts=cpu", "Q36_KOLIBRI_CPU_PREFILL": "1",
+                                         "DUMP": "unwanted.bin", "COLI_DFLASH": "draft"}), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            benchmark.main()
+            return output.getvalue()
+
+    def test_interleaved_runs_and_results(self):
+        output = self.run_main()
+        self.assertEqual([r[0] for r in self.runs],
+                         ["cpu", "gpu", "hybrid", "gpu", "hybrid", "cpu",
+                          "hybrid", "cpu", "gpu"])
+        for mode, env, _ in self.runs:
+            self.assertEqual(env["N_NEW"], "4")
+            self.assertEqual(env["COLI_CUDA"], "0" if mode == "cpu" else "1")
+            self.assertEqual(env["Q36_KOLIBRI_CPU_PREFILL"], "1" if mode == "hybrid" else "0")
+            self.assertEqual(env["Q36_STOP_EOS"], "0")
+            self.assertEqual(env["COLI_LOOKUP"], "0")
+            self.assertEqual(env["CACHE_ROUTE"], "0")
+            self.assertNotIn("COLI_PLACE", env)
+            self.assertNotIn("COLI_DFLASH", env)
+            self.assertNotIn("DUMP", env)
+        self.assertIn("cpu: TTFT 2.000s; decode 2.00 tok/s", output)
+        self.assertIn("GPU expert hits/misses 5/5", output)
+        self.assertEqual(len({r[2] for r in self.runs}), 9)
+
+    def test_kernel_skip_fails_before_inference(self):
+        self.kernel = "skipped"
+        with self.assertRaisesRegex(RuntimeError, "skip is not a pass"):
+            self.run_main()
+        self.assertFalse(self.runs)
+
+    def test_incomplete_or_invalid_results_fail(self):
+        prompt = "[enc] prompt tokens: 650\n"
+        for timing in ("", "[timing] generated=1 ttft_s=2.0 decode_s=1.0 decode_tokens=0",
+                       "[timing] generated=4 ttft_s=2.0 decode_s=0.0 decode_tokens=3",
+                       "[timing] generated=4 ttft_s=2.0 decode_s=1.0 decode_tokens=4"):
+            with self.subTest(timing=timing), self.assertRaises(RuntimeError):
+                benchmark.parse_result(prompt + timing, "cpu", 650, 4)
+
+    def test_gpu_fallback_and_missing_stats_fail(self):
+        log = "[enc] prompt tokens: 650\n[timing] generated=4 ttft_s=2.0 decode_s=1.0 decode_tokens=3\n"
+        with self.assertRaisesRegex(RuntimeError, "GPU sparse attention"):
+            benchmark.parse_result(log, "gpu", 650, 4)
+        log += benchmark.GPU_MARKER + "\n[qtier] CUDA VRAM expert tier active:\n"
+        with self.assertRaisesRegex(RuntimeError, "statistics missing"):
+            benchmark.parse_result(log, "gpu", 650, 4)
+        log += "[qtier] decode VRAM hit rate: 0.0 % (0 hits, 0 misses after the prefill)\n"
+        with self.assertRaisesRegex(RuntimeError, "batched CPU prefill"):
+            benchmark.parse_result(log, "hybrid", 650, 4)
+        with self.assertRaisesRegex(RuntimeError, "upload statistics missing"):
+            benchmark.parse_result(log, "gpu", 650, 4)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -106,6 +106,41 @@ For example:
 Q36_KOLIBRI_CPU_PREFILL=1 python3 c/tools/test_kolibri1_long.py /path/to/model.gguf --backend cuda
 ```
 
+For a repeatable CPU vs. GPU vs. hybrid performance comparison on Linux/WSL:
+
+```sh
+python3 c/tools/benchmark_kolibri1.py /path/to/model.gguf --backend cuda
+```
+
+Use `--backend hip` for HIP. By default this runs all three modes three times,
+with at least 640 prompt tokens and 64 generated tokens per run. It can take a
+long time and substantial memory; use `--repeats`, `--min-tokens` and
+`--new-tokens` to adjust the workload. Runs rotate the order, reuse the exact
+same prompt and write individual logs to the printed artifacts directory.
+Each run starts a fresh process with expert-tier warmstart disabled; model
+loading may still prepopulate caches, and the OS file cache is not cleared, so
+runs need not be equally cold.
+
+The benchmark disables EOS stopping and speculative decoding to measure the
+same number of tokens in each mode. Generated text can therefore continue
+past the natural end and repeat; this is a performance workload, not an
+output-quality comparison. The script checks the actual token count, GPU sparse
+attention, expert tier, and hybrid activation. It reports per-run decode expert
+hits and misses, plus total expert uploads; zero hits do not establish GPU
+expert acceleration. GPU and CPU outputs can diverge, so identical prompt and
+token counts do not guarantee identical expert routing or decode workloads.
+Lossy cache-aware routing is disabled for this comparison.
+Other environment settings, such as thread counts and VRAM limits, are
+inherited and should be kept consistent across benchmark invocations.
+
+TTFT is measured from the generation start until the first token is selected,
+including prompt processing (not model loading). Decode throughput uses the
+remaining generated tokens divided by elapsed time from first-token selection
+until generation returns, including any generation cleanup. Results include
+individual measurements and per-mode medians. `NOSTREAM=1` avoids measuring
+terminal streaming and logits dumps are disabled; the generated text is in
+each run's log.
+
 Tool calling is supported through the HTTP gateway using Qwen3.6's native
 `<tool_call>` / `<tool_response>` protocol. The gateway translates between
 the native format and the supported API tool representations; see the

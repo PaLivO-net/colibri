@@ -1,6 +1,7 @@
 """Exercise end-token handling in the standalone text-prompt engine."""
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import tempfile
@@ -49,6 +50,12 @@ class Qwen36CliEosTest(unittest.TestCase):
                 logits = struct.unpack_from(f"={VOCAB}f", data, row * VOCAB * 4)
                 tokens.append(max(range(VOCAB), key=logits.__getitem__))
             self.assertIn("Generated (8 new tokens)", baseline.stderr)
+            timing = re.search(
+                r"\[timing\] generated=(\d+) ttft_s=([\d.]+) "
+                r"decode_s=([\d.]+) decode_tokens=(\d+)", baseline.stderr)
+            self.assertIsNotNone(timing)
+            self.assertEqual((int(timing[1]), int(timing[4])), (8, 7))
+            self.assertGreater(float(timing[3]), 0)
 
             # Stop on the first token, then on the first token distinct from it.
             stop_index = next((i for i in range(1, len(tokens))

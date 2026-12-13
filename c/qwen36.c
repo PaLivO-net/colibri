@@ -13701,7 +13701,9 @@ int main(int argc, char **argv) {
     }
     const int stop_on_eos = !is_ref && (stop_eos ? *stop_eos == '1' : m.c.kolibri);
     n_new = generate(&m, prompt, np, n_new, out, stop_on_eos);
-    double dt = now_s() - t;
+    double finished = now_s();
+    double dt = finished - t;
+    double decode_seconds = g_ttft >= 0 ? finished - g_gen_t0 - g_ttft : 0;
 
     /* DUMP=<path>: the rows went out as they were sampled (dump_logits); say how many */
     dump_close(m.c.vocab);
@@ -13728,6 +13730,9 @@ int main(int argc, char **argv) {
     }
     double tot = m.hits + m.miss;
     if (g_ttft >= 0) fprintf(stderr, "TTFT: %.3f s (time to first token)\n", g_ttft);
+    if (!is_ref && n_new > 1 && decode_seconds > 0)
+        fprintf(stderr, "[timing] generated=%d ttft_s=%.6f decode_s=%.6f decode_tokens=%d\n",
+                n_new, g_ttft, decode_seconds, n_new - 1);
     q36_spec_report(&g_q36_run_spec, "run");
     q36_spec_free(&g_q36_run_spec);
     tm_report();
