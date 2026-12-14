@@ -141,13 +141,29 @@ python3 c/tools/benchmark_kolibri1.py /path/to/model.gguf --backend cuda --profi
 
 `--profile` enables `COLI_TIMERS=1` for every mode and prints the engine's
 prefill and decode phase timings and, when available, expert-tier issue,
-CPU-miss and take timings. The complete reports are also in each run's log.
+CPU-miss, shared-expert and take timings. `cpu-miss` covers the host interval
+for routed experts not issued to the GPU (including preparation and any
+waiting); `shared` is measured separately and may itself invoke GPU work.
+Both can overlap with the issued GPU expert group.
+The complete reports are also in each run's log.
 These are host-side elapsed times, may include waiting and overlap, and
 shared/router are subsets of MoE. They are not a complete GPU profile or a
 breakdown of GPU kernel and transfer durations. Asynchronous expert-group
 calls are not timed by `COLI_CUDA_PROFILE`; use a CUDA profiler for a GPU
 timeline. Instrumentation may affect throughput, so compare normal performance
 using runs without `--profile`.
+
+The attention detail separates Q/K/V projections, preparation (including
+normalization, RoPE and KV writes before attention), sparse position selection,
+GPU sparse-attention attempts, CPU sliding-window and full-attention cores,
+postprocessing and output projection. Prefill numbers are totals in milliseconds;
+decode numbers are milliseconds per decoded token. GPU-attempt detail reports
+host time packing selected KV rows and in the GPU backend call; the latter
+includes transfers, synchronization and device execution, not just kernel time.
+It is a subset of GPU-attempt, not an additional cost. A failed GPU attempt may
+be followed by a CPU fallback. A zero value can mean that a path was not used
+or that it rounded to zero. Small unaccounted overheads mean the detail need
+not add exactly to the overall attention time.
 
 `--threads` sets the OpenMP count consistently across runs and disables the
 automatic thread-count probe; omit it to retain the existing environment and

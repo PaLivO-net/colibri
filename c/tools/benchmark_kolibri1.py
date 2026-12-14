@@ -59,8 +59,9 @@ def parse_result(log, mode, prompt_tokens, requested):
 def profile_lines(log, mode):
     lines = [line for line in log.splitlines()
              if line.startswith("[timers]") and not line.startswith("[timers] window:")]
-    if not any(line.startswith("[timers] decode:") for line in lines) or not any(
-            line.startswith("[timers] prefill:") for line in lines):
+    required = ("[timers] decode:", "[timers] prefill:",
+                "[timers] attention decode (host ", "[timers] attention prefill (host ")
+    if not all(any(line.startswith(prefix) for line in lines) for prefix in required):
         raise RuntimeError(f"{mode}: requested phase timing report is missing")
     return lines
 

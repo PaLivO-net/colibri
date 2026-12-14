@@ -59,6 +59,18 @@ class Qwen36CliEosTest(unittest.TestCase):
             self.assertGreater(float(timing[3]), 0)
             self.assertIn("[timers] decode:", baseline.stderr)
             self.assertIn("[timers] prefill:", baseline.stderr)
+            for phase in ("decode", "prefill"):
+                self.assertRegex(
+                    baseline.stderr,
+                    rf"\[timers\] attention {phase} \(host ms(?:/token)?\): "
+                    r"qkv [\d.]+ \| prepare [\d.]+ \| sparse-route [\d.]+"
+                    r" \| gpu-attempt [\d.]+ \| cpu-window [\d.]+ \| cpu-full [\d.]+"
+                    r" \| post [\d.]+ \| output-proj [\d.]+")
+            env["COLI_TIMERS"] = "0"
+            untimed = run()
+            self.assertNotIn("[timers] attention ", untimed.stderr)
+            self.assertEqual(dump.read_bytes(), data)
+            env["COLI_TIMERS"] = "1"
 
             # Stop on the first token, then on the first token distinct from it.
             stop_index = next((i for i in range(1, len(tokens))

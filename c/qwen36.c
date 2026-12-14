@@ -1649,11 +1649,20 @@ static double g_tm_dec[6], g_tm_pre[6];   /* 0=deltanet 1=attention 2=moe_total 
 static long g_tm_dec_tokens = 0, g_tm_pre_tokens = 0;
 static double tm_now(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); return ts.tv_sec*1e3 + ts.tv_nsec/1e6; }
 static int tm_on(void){ if(g_timers<0){ const char *e=getenv("COLI_TIMERS"); g_timers = (e && *e=='1'); } return g_timers; }
-double g_qt_iss=0, g_qt_cpu=0, g_qt_tak=0;   /* QTIER-Phasen (Decode) */
+double g_qt_iss=0, g_qt_cpu=0, g_qt_shared=0, g_qt_tak=0;
 double g_dn_sub[4];                           /* DN: proj, conv+split, l2n+rec, norm+out */
 double g_tm_step=0;                           /* step() total (decode) */
 static double g_xf_load=0, g_xf_run=0;        /* expert_ffn path: expert fetch (misses) vs compute, decode */
 static double g_tm_win_moe=0; static int g_tm_win_n=0;
+enum { AT_QKV, AT_PREPARE, AT_ROUTE, AT_GPU, AT_CPU_WIN, AT_CPU_FULL,
+       AT_POST, AT_OUT, AT_COUNT };
+static double g_attn_sub[2][AT_COUNT], g_attn_gpu_pack[2], g_attn_gpu_call[2];
+static unsigned long g_attn_calls[2], g_attn_gpu_batches[2];
+static void tm_attn_next(int S, int part, double *start) {
+    double end = tm_now();
+    g_attn_sub[S == 1 ? 0 : 1][part] += end - *start;
+    *start = end;
+}
 static void tm_add(int S, int idx, double ms){
     if(S==1){
         g_tm_dec[idx]+=ms;
@@ -1685,11 +1694,27 @@ static void tm_report(void){
     if(g_xf_load+g_xf_run>0)
         fprintf(stderr,"[timers]   expert kernel: fetch %.2f | compute %.2f ms/token\n",
                 g_xf_load/g_tm_dec_tokens, g_xf_run/g_tm_dec_tokens);
-    if(g_qt_iss+g_qt_cpu+g_qt_tak>0)
-        fprintf(stderr,"[timers]   qtier: issue %.2f | cpu-miss %.2f | take %.2f ms/token\n",
-                g_qt_iss/g_tm_dec_tokens, g_qt_cpu/g_tm_dec_tokens, g_qt_tak/g_tm_dec_tokens);
+    if(g_tm_dec_tokens && g_qt_iss+g_qt_cpu+g_qt_shared+g_qt_tak>0)
+        fprintf(stderr,"[timers]   qtier: issue %.2f | cpu-miss %.2f | shared %.2f | take %.2f ms/token\n",
+                g_qt_iss/g_tm_dec_tokens, g_qt_cpu/g_tm_dec_tokens,
+                g_qt_shared/g_tm_dec_tokens, g_qt_tak/g_tm_dec_tokens);
     fprintf(stderr,"[timers] prefill: %ld tokens  dn=%.0f attn=%.0f moe=%.0f(sh=%.0f rt=%.0f) head=%.0f ms\n",
             g_tm_pre_tokens,g_tm_pre[0],g_tm_pre[1],g_tm_pre[2],g_tm_pre[3],g_tm_pre[4],g_tm_pre[5]);
+    for (int p=0; p<2; p++) {
+        long tokens = p ? g_tm_pre_tokens : g_tm_dec_tokens;
+        if (!g_attn_calls[p] || !tokens) continue;
+        double div = p ? 1.0 : (double)tokens;
+        double *a = g_attn_sub[p];
+        fprintf(stderr,"[timers] attention %s (host %s): qkv %.2f | prepare %.2f | sparse-route %.2f"
+                       " | gpu-attempt %.2f | cpu-window %.2f | cpu-full %.2f | post %.2f | output-proj %.2f\n",
+                p ? "prefill" : "decode", p ? "ms" : "ms/token",
+                a[AT_QKV]/div,a[AT_PREPARE]/div,a[AT_ROUTE]/div,a[AT_GPU]/div,
+                a[AT_CPU_WIN]/div,a[AT_CPU_FULL]/div,a[AT_POST]/div,a[AT_OUT]/div);
+        if (g_attn_gpu_batches[p])
+            fprintf(stderr,"[timers] attention %s gpu-attempt detail (host %s): pack %.2f | gpu-call %.2f (%lu batches)\n",
+                    p ? "prefill" : "decode", p ? "ms" : "ms/token",
+                    g_attn_gpu_pack[p]/div, g_attn_gpu_call[p]/div, g_attn_gpu_batches[p]);
+    }
 }
 static inline float *falloc(int64_t n) { return coli_falloc(n); }
 
@@ -6932,10 +6957,12 @@ static int32_t *kolibri1_sparse_positions(Model *m, int layer, const float *quer
 static int kolibri1_cuda_attention(Model *m, int source, const float *query,
                                    int S, int pos_base, float *ctx) {
     if (!kolibri1_gpu_available()) return 0;
+    const int timed = tm_on(), phase = S == 1 ? 0 : 1;
     const int H = m->c.q_heads, KV = m->c.kv_heads, hd = m->c.head_dim;
     const int batch_rows = 32;
     const Q36Row *mr = m->mux_rows;
     for (int base = 0; base < S; base += batch_rows) {
+        double pack_start = timed ? tm_now() : 0;
         const int rows = S - base < batch_rows ? S - base : batch_rows;
         size_t max_positions = 0;
         for (int r = 0; r < rows; ++r) {
@@ -6982,10 +7009,19 @@ static int kolibri1_cuda_attention(Model *m, int source, const float *query,
                 }
             }
         }
-        const int ok = packed_ok && kolibri1_gpu_attention(
-            ctx + (int64_t)base * H * hd,
-            query + (int64_t)base * H * hd, keys, values, counts,
-            rows, H, KV, hd, (int)max_positions, 1.0f / sqrtf((float)hd));
+        int ok = 0;
+        if (packed_ok) {
+            double call_start = timed ? tm_now() : 0;
+            if (timed) g_attn_gpu_pack[phase] += call_start - pack_start;
+            ok = kolibri1_gpu_attention(
+                ctx + (int64_t)base * H * hd,
+                query + (int64_t)base * H * hd, keys, values, counts,
+                rows, H, KV, hd, (int)max_positions, 1.0f / sqrtf((float)hd));
+            if (timed) {
+                g_attn_gpu_call[phase] += tm_now() - call_start;
+                g_attn_gpu_batches[phase]++;
+            }
+        }
         free(counts); free(keys); free(values);
         if (!ok) return 0;
     }
@@ -6999,6 +7035,9 @@ static int kolibri1_cuda_attention(Model *m, int source, const float *query,
  *  - scale = head_dim^-0.5; GQA repeat_kv.
  *  - attn_out = attn_out * sigmoid(gate), then o_proj (input dim = q_heads*head_dim). */
 static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_base, float *out) {
+    const int timed = tm_on();
+    double attn_start = timed ? tm_now() : 0;
+    if (timed) g_attn_calls[S == 1 ? 0 : 1]++;
     Cfg *c = &m->c;
     int H = c->q_heads, KV = c->kv_heads, hd = c->head_dim, D = c->hidden;
     int kvd = c->k_head_dim;
@@ -7022,6 +7061,7 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
         if (!qtd_batch(l->qth_k, k, x, S, D, kv_out))  matmul_d(k, x, &l->k, S, D, kv_out);
         if (!qtd_batch(l->qth_v, vv, x, S, D, kv_out)) matmul_d(vv, x, &l->v, S, D, kv_out);
     }
+    if (timed) tm_attn_next(S, AT_QKV, &attn_start);
     /* split q into query (first hd) and gate (next gate_dim), both per head */
     float *query = falloc((int64_t)S*H*hd);
     float *gate  = gate_dim ? falloc((int64_t)S*H*gate_dim) : NULL;   /* qwen3_moe: no gate */
@@ -7097,11 +7137,14 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
         }
     float *ctx = falloc((int64_t)S*H*hd);
     int32_t *sparse_pos = NULL;
+    if (timed) tm_attn_next(S, AT_PREPARE, &attn_start);
     if (c->kolibri && !win)
         sparse_pos = kolibri1_sparse_positions(m, layer, query, S, pos_base);
+    if (timed) tm_attn_next(S, AT_ROUTE, &attn_start);
     int sparse_cuda = 0;
     if (sparse_pos)
         sparse_cuda = kolibri1_cuda_attention(m, q36_kv_source(c, layer), query, S, pos_base, ctx);
+    if (timed) tm_attn_next(S, AT_GPU, &attn_start);
     if (sparse_cuda) {
         static int noted = 0;
         if (!noted) {
@@ -7111,6 +7154,7 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
     }
     if (!sparse_cuda)
         attention_scores_ctx(m, l, kv_layer, query, k, vv, S, pos_base, win, ring, ctx);
+    if (timed) tm_attn_next(S, win ? AT_CPU_WIN : AT_CPU_FULL, &attn_start);
     if (sparse_pos) {
         free(sparse_pos);
         free((void *)m->kolibri_sparse_count);
@@ -7154,7 +7198,9 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
         int o = ((int64_t)s*H + hh)*hd + dd;
         ag[o] = gate_dim ? ctx[o] * (1.f / (1.f + expf(-gate[o]))) : ctx[o];
     }
+    if (timed) tm_attn_next(S, AT_POST, &attn_start);
     if (!qtd_batch(l->qth_o, out, ag, S, H*hd, D)) matmul_d(out, ag, &l->o, S, H*hd, D);
+    if (timed) tm_attn_next(S, AT_OUT, &attn_start);
     free(q); free(k); free(vv); free(query); free(gate); free(ctx); free(ag);
 }
 
@@ -8110,6 +8156,8 @@ static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out,
             uint32_t qmask = qt_issue_mode(layer, idx, K, xs, skip_full_scan);
             double _q1 = tm_now();
             qt_cpu_misses(m, layer, xs, idx, val, qmask, out + (int64_t)s*D, g, u, hh);
+            double _qm = tm_on() && S==1 ? tm_now() : 0;
+            double _qs = 0;
             /* Compute the shared expert NOW so it overlaps with the GPU
              * groups; the common block below is skipped. Not for a caller that
              * wants the routed experts only (the dense chain runs the shared
@@ -8129,7 +8177,8 @@ static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out,
                 }
                 float *os = out + (int64_t)s*D;
                 for (int d = 0; d < D; d++) os[d] += sgate * shd[d];
-                tm_add(S, 3, tm_now()-_ts2);
+                _qs = tm_now()-_ts2;
+                tm_add(S, 3, _qs);
             }
             double _q2 = tm_now();
             if(!(l->post_en ? qt_take_scaled(qmask, val, K, out + (int64_t)s*D, l->post_en, c->post_eps)
@@ -8138,8 +8187,8 @@ static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out,
                 exit(1);
             }
             if (tm_on() && S==1) {
-                extern double g_qt_iss, g_qt_cpu, g_qt_tak;
-                g_qt_iss += _q1-_q0; g_qt_cpu += _q2-_q1; g_qt_tak += tm_now()-_q2;
+                g_qt_iss += _q1-_q0; g_qt_cpu += _qm-_q1;
+                g_qt_shared += _qs; g_qt_tak += tm_now()-_q2;
             }
         } else {
             for (int kk = 0; kk < K; kk++) {

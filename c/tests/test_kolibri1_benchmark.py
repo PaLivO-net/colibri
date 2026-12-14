@@ -56,8 +56,13 @@ class BenchmarkTest(unittest.TestCase):
             if env.get("COLI_TIMERS") == "1" and self.include_timers:
                 result += ("[timers] decode: 3 tokens  (shared/router are subsets of moe_total)\n"
                            "[timers]   moe_total      600.0 ms  200.00 ms/token\n"
-                           "[timers]   qtier: issue 1.00 | cpu-miss 2.00 | take 3.00 ms/token\n"
-                           "[timers] prefill: 650 tokens  dn=0 attn=10 moe=100(sh=0 rt=1) head=1 ms\n")
+                           "[timers]   qtier: issue 1.00 | cpu-miss 2.00 | shared 3.00 | take 4.00 ms/token\n"
+                           "[timers] prefill: 650 tokens  dn=0 attn=10 moe=100(sh=0 rt=1) head=1 ms\n"
+                           "[timers] attention decode (host ms/token): qkv 1.00 | prepare 2.00 | sparse-route 3.00"
+                           " | gpu-attempt 4.00 | cpu-window 5.00 | cpu-full 6.00 | post 7.00 | output-proj 8.00\n"
+                           "[timers] attention prefill (host ms): qkv 1.00 | prepare 2.00 | sparse-route 3.00"
+                           " | gpu-attempt 4.00 | cpu-window 5.00 | cpu-full 6.00 | post 7.00 | output-proj 8.00\n"
+                           "[timers] attention decode gpu-attempt detail (host ms/token): pack 1.00 | gpu-call 2.00 (3 batches)\n")
             return result
         return ""
 
@@ -105,12 +110,21 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(output.count("[timers] decode:"), 9)
         self.assertEqual(output.count("[timers] prefill:"), 9)
         self.assertIn("[timers]   qtier: issue", output)
+        self.assertIn("cpu-miss 2.00 | shared 3.00", output)
+        self.assertEqual(output.count("[timers] attention decode (host ms/token):"), 9)
+        self.assertEqual(output.count("[timers] attention prefill (host ms):"), 9)
+        self.assertEqual(output.count("gpu-attempt detail"), 9)
         self.assertIn("not a complete GPU kernel/transfer profile", output)
 
     def test_missing_requested_profile_fails(self):
         self.include_timers = False
         with self.assertRaisesRegex(RuntimeError, "phase timing report is missing"):
             self.run_main("--profile")
+
+    def test_incomplete_attention_detail_fails(self):
+        log = "[timers] decode:\n[timers] prefill:\n[timers] attention decode (host ms/token): qkv 1.0\n"
+        with self.assertRaisesRegex(RuntimeError, "phase timing report is missing"):
+            benchmark.profile_lines(log, "cpu")
 
     def test_invalid_threads_are_rejected(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):

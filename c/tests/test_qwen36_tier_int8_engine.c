@@ -190,6 +190,38 @@ static void case_int8(void) {
     /* outcome: tier_pointer_still_targets_live_weights */
     ck(tier_live, "the pointer the tier kept still targets the live int8 block");
 
+    /* The fake group refuses the GPU issue, forcing the CPU miss path. */
+    Layer layer; memset(&layer, 0, sizeof layer);
+    layer.gate.w = calloc((size_t)NE * EXP_D, sizeof(float));
+    layer.gate.I = EXP_D; layer.gate.O = NE;
+    layer.sh_I = EXP_IH;
+    layer.sh_g.w = calloc((size_t)EXP_IH * EXP_D, sizeof(float));
+    layer.sh_u.w = calloc((size_t)EXP_IH * EXP_D, sizeof(float));
+    layer.sh_d.w = calloc((size_t)EXP_D * EXP_IH, sizeof(float));
+    layer.sh_g.I = layer.sh_u.I = EXP_D;
+    layer.sh_g.O = layer.sh_u.O = EXP_IH;
+    layer.sh_d.I = EXP_IH; layer.sh_d.O = EXP_D;
+    m.L = &layer;
+    float input[EXP_D], ref[EXP_D], got[EXP_D];
+    for (int i = 0; i < EXP_D; i++) input[i] = 0.01f * i;
+    setenv("QWEN_EXPERT_KERNEL", "0", 1);
+    g_timers = 0;
+    moe_ex(&m, &layer, 0, input, 1, ref, NULL, 0);
+    g_timers = 1;
+    g_qt_iss = g_qt_cpu = g_qt_shared = g_qt_tak = 0;
+    g_tm_dec[3] = 0;
+    moe_ex(&m, &layer, 0, input, 1, got, NULL, 0);
+    ck(!memcmp(ref, got, sizeof got), "profiling preserves MoE output");
+    ck(g_qt_cpu > 0 && g_qt_shared > 0, "CPU miss and shared expert are timed separately");
+    ck(g_qt_shared == g_tm_dec[3], "tier shared time matches the shared expert interval");
+    g_qt_shared = 0;
+    moe_ex(&m, &layer, 0, input, 1, got, NULL, 1);
+    ck(g_qt_shared == 0, "routed-only MoE records no shared expert time");
+    free((void *)layer.gate.w);
+    free((void *)layer.sh_g.w); free((void *)layer.sh_u.w); free((void *)layer.sh_d.w);
+    m.L = NULL;
+    g_timers = -1;
+
     qt_shutdown();
     free_model(&m);
 }

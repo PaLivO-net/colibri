@@ -171,7 +171,28 @@ static void run_case(const char *name, int H, int KV, int hd, int D,
     float *out_ref = falloc((int64_t)S * D);
 
     /* Run optimized attention() */
+    g_timers = 0;
     attention(&m, &l, 0, x, S, hist_len, out_got);
+
+    if ((S == 1 && threads == 4) || ring) {
+        memcpy(K_buf, K_snap, kv_bytes); memcpy(V_buf, V_snap, kv_bytes);
+        if (ring) memcpy(m.ring_pos, rp_snap, (size_t)ring * sizeof(int));
+        float *timed = falloc((int64_t)S * D);
+        memset(g_attn_sub, 0, sizeof g_attn_sub);
+        memset(g_attn_calls, 0, sizeof g_attn_calls);
+        g_timers = 1;
+        attention(&m, &l, 0, x, S, hist_len, timed);
+        int phase = S == 1 ? 0 : 1;
+        CHECK(!memcmp(out_got, timed, (size_t)S * D * sizeof(float)),
+              "%s: attention profiling changed output", name);
+        CHECK(g_attn_calls[phase] == 1 && g_attn_calls[1-phase] == 0,
+              "%s: attention timing recorded in the wrong phase", name);
+        CHECK(g_attn_sub[phase][win ? AT_CPU_WIN : AT_CPU_FULL] > 0 &&
+              g_attn_sub[phase][win ? AT_CPU_FULL : AT_CPU_WIN] == 0,
+              "%s: attention core timing recorded in the wrong category", name);
+        free(timed);
+        g_timers = 0;
+    }
 
     /* Restore K/V state and run reference path */
     memcpy(K_buf, K_snap, kv_bytes);
