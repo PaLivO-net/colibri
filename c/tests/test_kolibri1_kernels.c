@@ -128,6 +128,110 @@ static void test_topk_is_stable_and_respects_candidates(void) {
     assert(selected[0] == 2 && selected[1] == 3 && selected[2] == 0);
 }
 
+static size_t reference_topk(const float *scores, const uint8_t *eligible,
+                             size_t count, size_t k, int32_t *selected) {
+    size_t written = 0;
+    while (written < k) {
+        size_t best = count;
+        float best_score = -INFINITY;
+        for (size_t i = 0; i < count; ++i) {
+            if (eligible && !eligible[i]) continue;
+            int seen = 0;
+            for (size_t j = 0; j < written; ++j) seen |= selected[j] == (int32_t)i;
+            if (!seen && (best == count || scores[i] > best_score)) {
+                best = i;
+                best_score = scores[i];
+            }
+        }
+        if (best == count) break;
+        selected[written++] = (int32_t)best;
+    }
+    return written;
+}
+
+static void check_topk(const float *scores, const uint8_t *eligible, size_t count, size_t k) {
+    int32_t *expected = malloc((count + 1) * sizeof(*expected));
+    int32_t *actual = malloc((count + 1) * sizeof(*actual));
+    assert(expected && actual);
+    size_t want = reference_topk(scores, eligible, count, k, expected);
+    size_t got = kolibri1_select_topk(scores, eligible, count, k, actual);
+    assert(got == want);
+    assert(!memcmp(expected, actual, got * sizeof(*actual)));
+    free(expected);
+    free(actual);
+}
+
+static void test_topk_matches_reference(void) {
+    enum { N = 720 };
+    float scores[N];
+    uint8_t eligible[N];
+    const float special[] = {NAN, 1.0f, INFINITY, -INFINITY, -0.0f, 0.0f, NAN, 1.0f};
+    const uint8_t special_mask[] = {0, 1, 1, 1, 1, 1, 0, 1};
+    check_topk(special, NULL, 8, 8);
+    check_topk(special, special_mask, 8, 6);
+    uint32_t random = 0x5ad37u;
+    for (int pass = 0; pass < 160; ++pass) {
+        size_t count = (size_t)(pass * 43 % 130);
+        for (size_t i = 0; i < count; ++i) {
+            random = random * 1664525u + 1013904223u;
+            scores[i] = (float)((int)(random % 13) - 6);
+            eligible[i] = (random >> 8) % 4 != 0;
+        }
+        if (count > 5 && pass % 3 == 0) scores[5] = NAN;
+        if (count > 10 && pass % 5 == 0) scores[10] = -INFINITY;
+        if (count > 20 && pass % 7 == 0) scores[20] = INFINITY;
+        check_topk(scores, pass % 2 ? eligible : NULL, count, (size_t)(pass * 17 % 150));
+    }
+    for (size_t i = 0; i < N; ++i) {
+        scores[i] = (float)((i * 97) % 37);
+        eligible[i] = i >= 8 && i < N - 128;
+    }
+    check_topk(scores, eligible, N, 512);
+    check_topk(scores, eligible, N, N + 1);
+    memset(eligible, 0, sizeof eligible);
+    check_topk(scores, eligible, N, 512);
+}
+
+static void test_sparse_route_long_prompt_matches_reference(void) {
+    enum { CAP = 8192, POS = 661, TOPK = 512 };
+    TestKv kv = {.rows = 1};
+    int32_t pool[32] = {0}, chosen[TOPK], expected[POS + 1];
+    size_t pool_count = 0;
+    uint8_t ready = 0, eligible[POS + 1] = {0};
+    float query[16] = {1}, route_query[16], scores[POS + 1], key[16];
+    const int position = POS;
+    Kolibri1RouteConfig c = {
+        .rows = CAP, .pool_stride = 32, .query_heads = 1, .kv_heads = 1,
+        .head_dim = 16, .topk = TOPK, .block_size = 64, .candidate_blocks = 32,
+        .is_indexer = 1, .pool_positions = pool, .pool_counts = &pool_count,
+        .pool_ready = &ready, .read_key = test_read_key, .read_key_context = &kv,
+    };
+    int32_t *positions = NULL;
+    size_t *counts = NULL, stride = 0;
+    char error[128];
+    assert(kolibri1_sparse_route(&c, query, 1, &position, &positions,
+                                 &counts, &stride, error, sizeof error));
+    assert(ready && pool_count == SIZE_MAX);
+    memcpy(route_query, query, sizeof query);
+    kolibri1_round_nvfp4(route_query, 16);
+    kolibri1_candidate_mask(eligible, POS, 64, pool, pool_count);
+    for (int p = 0; p <= POS; ++p) {
+        if (!eligible[p]) continue;
+        assert(test_read_key(&kv, 0, p, key, 16));
+        scores[p] = kolibri1_route_score(route_query, key, 1, 16);
+    }
+    size_t n = reference_topk(scores, eligible, POS + 1, TOPK, chosen);
+    for (size_t j = 0; j < n; ++j) eligible[chosen[j]] = 2;
+    size_t expected_count = 0;
+    for (int p = 0; p <= POS; ++p)
+        if (eligible[p] == 2 || p < 8 || p >= POS - 127)
+            expected[expected_count++] = p;
+    assert(counts[0] == expected_count);
+    assert(!memcmp(expected, positions, expected_count * sizeof(*expected)));
+    free(positions);
+    free(counts);
+}
+
 static void test_sparse_positions_keep_sink_recent_and_routed_keys(void) {
     float scores[160];
     uint8_t eligible[160] = {0};
@@ -187,6 +291,8 @@ int main(void) {
     test_sparse_route_builds_and_reuses_per_row_pools();
     test_nvfp4_rounding();
     test_topk_is_stable_and_respects_candidates();
+    test_topk_matches_reference();
+    test_sparse_route_long_prompt_matches_reference();
     test_sparse_positions_keep_sink_recent_and_routed_keys();
     test_candidate_mask_clips_sink_recent_and_block_pool();
     test_route_score_and_candidate_blocks();

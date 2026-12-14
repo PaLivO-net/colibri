@@ -73,8 +73,8 @@ static inline void kolibri1_round_nvfp4(float *values, size_t count) {
     }
 }
 
-static inline size_t kolibri1_select_topk(const float *scores, const uint8_t *eligible,
-                                           size_t count, size_t k, int32_t *selected) {
+static inline size_t kolibri1_select_topk_fallback(const float *scores, const uint8_t *eligible,
+                                                    size_t count, size_t k, int32_t *selected) {
     size_t written = 0;
     while (written < k) {
         size_t best = count;
@@ -90,6 +90,61 @@ static inline size_t kolibri1_select_topk(const float *scores, const uint8_t *el
         }
         if (best == count) break;
         selected[written++] = (int32_t)best;
+    }
+    return written;
+}
+
+static inline int kolibri1_topk_worse(const float *scores, int32_t a, int32_t b) {
+    return scores[a] < scores[b] || (scores[a] == scores[b] && a > b);
+}
+
+static inline void kolibri1_topk_sift(const float *scores, int32_t *heap, size_t size, size_t at) {
+    int32_t value = heap[at];
+    while (at < size / 2) {
+        size_t child = 2 * at + 1;
+        if (child + 1 < size && kolibri1_topk_worse(scores, heap[child + 1], heap[child]))
+            ++child;
+        if (!kolibri1_topk_worse(scores, heap[child], value)) break;
+        heap[at] = heap[child];
+        at = child;
+    }
+    heap[at] = value;
+}
+
+static inline size_t kolibri1_select_topk(const float *scores, const uint8_t *eligible,
+                                          size_t count, size_t k, int32_t *selected) {
+    if (!k || !count) return 0;
+    /* A NaN makes the original scan's comparison order significant. */
+    if (count > INT32_MAX)
+        return kolibri1_select_topk_fallback(scores, eligible, count, k, selected);
+    for (size_t i = 0; i < count; ++i)
+        if ((!eligible || eligible[i]) && isnan(scores[i]))
+            return kolibri1_select_topk_fallback(scores, eligible, count, k, selected);
+
+    /* Keep the worst selected item at the root; ties favor the lower index. */
+    size_t written = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (eligible && !eligible[i]) continue;
+        const int32_t item = (int32_t)i;
+        if (written < k) {
+            size_t at = written++;
+            while (at) {
+                size_t parent = (at - 1) / 2;
+                if (!kolibri1_topk_worse(scores, item, selected[parent])) break;
+                selected[at] = selected[parent];
+                at = parent;
+            }
+            selected[at] = item;
+        } else if (kolibri1_topk_worse(scores, selected[0], item)) {
+            selected[0] = item;
+            kolibri1_topk_sift(scores, selected, written, 0);
+        }
+    }
+    for (size_t size = written; size > 1; --size) {
+        int32_t worst = selected[0];
+        selected[0] = selected[size - 1];
+        selected[size - 1] = worst;
+        kolibri1_topk_sift(scores, selected, size - 1, 0);
     }
     return written;
 }
