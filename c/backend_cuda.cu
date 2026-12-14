@@ -2825,9 +2825,13 @@ extern "C" int coli_cuda_kolibri_attention_available(void) {
     return 1;
 }
 
-extern "C" int coli_cuda_kolibri_attention(int device, float *out, const float *q,
+extern "C" int coli_cuda_kolibri_attention_profiled(int device, float *out, const float *q,
         const float *k, const float *v, const int32_t *counts,
-        int S, int H, int KVH, int D, int max_positions, float scale) {
+        int S, int H, int KVH, int D, int max_positions, float scale,
+        ColiCudaKolibriProfile *profile) {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point start;
+    if (profile) { *profile = {}; start = Clock::now(); }
     if (fault_injected() || !out || !q || !k || !v || !counts ||
         S < 1 || H < 1 || KVH < 1 || H % KVH || D < 1 || D > 256 ||
         D % 16 || max_positions < 1) return 0;
@@ -2855,17 +2859,43 @@ extern "C" int coli_cuda_kolibri_attention(int device, float *out, const float *
         !reserve_bytes(&counts_dev, &ctx->kolibri_counts_cap, cn * sizeof(int))) return 0;
     ctx->kolibri_counts = (int *)counts_dev;
     for (int s = 0; s < S; ++s) if (counts[s] < 0 || counts[s] > max_positions) return 0;
+    if (profile) {
+        auto now = Clock::now();
+        profile->setup_ms = std::chrono::duration<double, std::milli>(now - start).count();
+        start = now;
+    }
     if (!cuda_ok(cudaMemcpy(ctx->kolibri_q, q, qn * sizeof(float), cudaMemcpyHostToDevice), "Kolibri query upload") ||
         !cuda_ok(cudaMemcpy(ctx->kolibri_k, k, kn * sizeof(float), cudaMemcpyHostToDevice), "Kolibri key upload") ||
         !cuda_ok(cudaMemcpy(ctx->kolibri_v, v, kn * sizeof(float), cudaMemcpyHostToDevice), "Kolibri value upload") ||
         !cuda_ok(cudaMemcpy(ctx->kolibri_counts, counts, cn * sizeof(int), cudaMemcpyHostToDevice), "Kolibri counts upload")) return 0;
+    if (profile) {
+        auto now = Clock::now();
+        profile->upload_ms = std::chrono::duration<double, std::milli>(now - start).count();
+        start = now;
+    }
     const dim3 grid((unsigned)S, (unsigned)H);
     coli_launch(kolibri_sparse_attn_k, grid, 256, 0, 0,
                 ctx->kolibri_q, ctx->kolibri_k, ctx->kolibri_v, ctx->kolibri_counts,
                 ctx->kolibri_out, S, H, KVH, D, max_positions, scale);
-    if (!cuda_ok(cudaGetLastError(), "Kolibri sparse attention launch") ||
-        !cuda_ok(cudaMemcpy(out, ctx->kolibri_out, qn * sizeof(float), cudaMemcpyDeviceToHost), "Kolibri context download")) return 0;
+    if (!cuda_ok(cudaGetLastError(), "Kolibri sparse attention launch")) return 0;
+    if (profile) {
+        auto now = Clock::now();
+        profile->launch_ms = std::chrono::duration<double, std::milli>(now - start).count();
+        start = now;
+    }
+    if (!cuda_ok(cudaMemcpy(out, ctx->kolibri_out, qn * sizeof(float), cudaMemcpyDeviceToHost), "Kolibri context download")) return 0;
+    if (profile) {
+        profile->download_wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        profile->available = 1;
+    }
     return 1;
+}
+
+extern "C" int coli_cuda_kolibri_attention(int device, float *out, const float *q,
+        const float *k, const float *v, const int32_t *counts,
+        int S, int H, int KVH, int D, int max_positions, float scale) {
+    return coli_cuda_kolibri_attention_profiled(device, out, q, k, v, counts, S, H, KVH, D,
+                                                 max_positions, scale, nullptr);
 }
 
 /* ---- gated delta layer on the device (see backend_cuda.h) ---------------- */

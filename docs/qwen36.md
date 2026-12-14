@@ -160,6 +160,11 @@ postprocessing and output projection. Prefill numbers are totals in milliseconds
 decode numbers are milliseconds per decoded token. GPU-attempt detail reports
 host time packing selected KV rows and in the GPU backend call; the latter
 includes transfers, synchronization and device execution, not just kernel time.
+The GPU-call breakdown separates host-side setup, uploads, launch and
+download-plus-wait. The last interval includes waiting for the kernel and any
+other required GPU work as well as the download; it is not kernel time.
+These intervals are subsets of GPU-call and can include synchronization.
+Older backend DLLs may not provide the breakdown.
 It is a subset of GPU-attempt, not an additional cost. A failed GPU attempt may
 be followed by a CPU fallback. A zero value can mean that a path was not used
 or that it rounded to zero. Small unaccounted overheads mean the detail need

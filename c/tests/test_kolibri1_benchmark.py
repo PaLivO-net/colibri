@@ -62,7 +62,8 @@ class BenchmarkTest(unittest.TestCase):
                            " | gpu-attempt 4.00 | cpu-window 5.00 | cpu-full 6.00 | post 7.00 | output-proj 8.00\n"
                            "[timers] attention prefill (host ms): qkv 1.00 | prepare 2.00 | sparse-route 3.00"
                            " | gpu-attempt 4.00 | cpu-window 5.00 | cpu-full 6.00 | post 7.00 | output-proj 8.00\n"
-                           "[timers] attention decode gpu-attempt detail (host ms/token): pack 1.00 | gpu-call 2.00 (3 batches)\n")
+                           "[timers] attention decode gpu-attempt detail (host ms/token): pack 1.00 | gpu-call 2.00 (3 batches)\n"
+                           "[timers] attention decode gpu-call breakdown (host ms/token): setup 0.10 | upload 0.20 | launch 0.30 | download+wait 1.40 (3/3 batches)\n")
             return result
         return ""
 
@@ -114,6 +115,7 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(output.count("[timers] attention decode (host ms/token):"), 9)
         self.assertEqual(output.count("[timers] attention prefill (host ms):"), 9)
         self.assertEqual(output.count("gpu-attempt detail"), 9)
+        self.assertEqual(output.count("gpu-call breakdown"), 9)
         self.assertIn("not a complete GPU kernel/transfer profile", output)
 
     def test_missing_requested_profile_fails(self):

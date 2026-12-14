@@ -64,7 +64,6 @@ int main() {
               1.0f / std::sqrt((float)D));
     const int ok = coli_cuda_kolibri_attention(device, got.data(), q.data(), k.data(), v.data(),
                                                 counts, S, H, KVH, D, P, 1.0f / std::sqrt((float)D));
-    coli_cuda_shutdown();
     if (!ok) {
         std::fprintf(stderr, "Kolibri CUDA sparse attention failed to launch\n");
         return 1;
@@ -76,6 +75,20 @@ int main() {
             return 1;
         }
     }
+    ColiCudaKolibriProfile profile = {};
+    if (!coli_cuda_kolibri_attention_profiled(device, got.data(), q.data(), k.data(), v.data(),
+                                               counts, S, H, KVH, D, P, 1.0f / std::sqrt((float)D),
+                                               &profile) || !profile.available) {
+        std::fprintf(stderr, "Kolibri CUDA sparse attention profiling failed\n");
+        return 1;
+    }
+    for (size_t i = 0; i < got.size(); ++i) {
+        if (!std::isfinite(got[i]) || std::fabs(got[i] - expected[i]) > 2e-5f) {
+            std::fprintf(stderr, "Profiled Kolibri sparse attention mismatch at %zu\n", i);
+            return 1;
+        }
+    }
+    coli_cuda_shutdown();
     std::puts("Kolibri CUDA sparse attention: OK");
     return 0;
 }

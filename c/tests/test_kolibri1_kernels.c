@@ -1,4 +1,5 @@
 #include "../kolibri1.h"
+#include "../kv16.h"
 
 #include <assert.h>
 #include <math.h>
@@ -10,6 +11,44 @@
 typedef struct {
     size_t rows;
 } TestKv;
+
+static void test_pack_workspace_and_rows(void) {
+    enum { HEADS = 2, ROWS = 3, DIM = 16, CACHE_DIM = 20, MAX = 4 };
+    float k[HEADS * ROWS * CACHE_DIM], v[HEADS * ROWS * CACHE_DIM];
+    uint16_t k16[HEADS * ROWS * CACHE_DIM], v16[HEADS * ROWS * CACHE_DIM];
+    const int32_t positions[] = {4, 2, 3};
+    for (size_t i = 0; i < sizeof(k) / sizeof(*k); ++i) {
+        k[i] = (float)i / 8.0f;
+        v[i] = -(float)i / 16.0f;
+        k16[i] = kv16_from(k[i]);
+        v16[i] = kv16_from(v[i]);
+    }
+    Kolibri1PackWorkspace w = {0};
+    assert(kolibri1_pack_reserve(&w, MAX * HEADS * DIM));
+    float *original = w.keys;
+    assert(kolibri1_pack_reserve(&w, HEADS * DIM) && w.keys == original);
+    assert(!kolibri1_pack_reserve(&w, SIZE_MAX) && w.keys == original);
+    for (int half = 0; half <= 1; ++half) {
+        memset(w.keys, 0x7f, w.capacity * sizeof(float));
+        memset(w.values, 0x7f, w.capacity * sizeof(float));
+        assert(kolibri1_pack_row(w.keys, w.values, half ? (const void *)k16 : (const void *)k,
+                                 half ? (const void *)v16 : (const void *)v,
+                                 positions, 3, MAX, 4, ROWS, HEADS, DIM, CACHE_DIM, half));
+        for (size_t j = 0; j < 3; ++j) for (int h = 0; h < HEADS; ++h) for (int d = 0; d < DIM; ++d) {
+            size_t src = ((size_t)h * ROWS + (size_t)(positions[j] % ROWS)) * CACHE_DIM + (size_t)d;
+            size_t dst = (j * HEADS + (size_t)h) * DIM + (size_t)d;
+            assert(w.keys[dst] == (half ? kv16_to(k16[src]) : k[src]));
+            assert(w.values[dst] == (half ? kv16_to(v16[src]) : v[src]));
+        }
+        for (size_t i = 3 * HEADS * DIM; i < MAX * HEADS * DIM; ++i)
+            assert(w.keys[i] == 0.0f && w.values[i] == 0.0f);
+    }
+    assert(!kolibri1_pack_row(w.keys, w.values, k, v, positions, 3, MAX, 3,
+                              ROWS, HEADS, DIM, CACHE_DIM, 0));
+    assert(kolibri1_pack_reserve(&w, 2 * MAX * HEADS * DIM));
+    kolibri1_pack_free(&w);
+    assert(!w.keys && !w.values && !w.capacity);
+}
 
 static int test_read_key(void *context, int row, int position, float *key,
                          size_t head_dim) {
@@ -288,6 +327,7 @@ static void test_route_score_and_candidate_blocks(void) {
 }
 
 int main(void) {
+    test_pack_workspace_and_rows();
     test_sparse_route_builds_and_reuses_per_row_pools();
     test_nvfp4_rounding();
     test_topk_is_stable_and_respects_candidates();

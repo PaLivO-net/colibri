@@ -31,6 +31,19 @@ int kolibri1_sparse_route(const Kolibri1RouteConfig *config, const float *query,
                           int32_t **selected_positions, size_t **selected_counts,
                           size_t *selected_stride, char *error, size_t error_cap);
 
+typedef struct {
+    float *keys, *values;
+    size_t capacity;
+} Kolibri1PackWorkspace;
+
+int kolibri1_pack_reserve(Kolibri1PackWorkspace *workspace, size_t elements);
+void kolibri1_pack_free(Kolibri1PackWorkspace *workspace);
+int kolibri1_pack_row(float *keys, float *values, const void *source_keys,
+                      const void *source_values, const int32_t *positions,
+                      size_t count, size_t max_positions, int position,
+                      int cache_rows, int kv_heads, int head_dim,
+                      int cache_head_dim, int kv16);
+
 static inline float kolibri1_e4m3_value(uint8_t code) {
     const unsigned e = (code >> 3) & 0x0f;
     const unsigned m = code & 0x07;

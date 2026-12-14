@@ -1,8 +1,80 @@
 #include "kolibri1.h"
+#include "kv16.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+int kolibri1_pack_reserve(Kolibri1PackWorkspace *w, size_t elements) {
+    if (elements <= w->capacity) return 1;
+    const size_t limit = SIZE_MAX / sizeof(float);
+    if (elements > limit) return 0;
+    size_t capacity = elements;
+    if (w->capacity <= limit - w->capacity / 4) {
+        size_t grown = w->capacity + w->capacity / 4;
+        if (grown > capacity) capacity = grown;
+    }
+    float *keys = malloc(capacity * sizeof(*keys));
+    float *values = malloc(capacity * sizeof(*values));
+    if (!keys || !values) {
+        free(keys);
+        free(values);
+        if (capacity == elements) return 0;
+        capacity = elements;
+        keys = malloc(capacity * sizeof(*keys));
+        values = malloc(capacity * sizeof(*values));
+        if (!keys || !values) {
+            free(keys);
+            free(values);
+            return 0;
+        }
+    }
+    free(w->keys);
+    free(w->values);
+    w->keys = keys;
+    w->values = values;
+    w->capacity = capacity;
+    return 1;
+}
+
+void kolibri1_pack_free(Kolibri1PackWorkspace *w) {
+    free(w->keys);
+    free(w->values);
+    w->keys = w->values = NULL;
+    w->capacity = 0;
+}
+
+int kolibri1_pack_row(float *keys, float *values, const void *source_keys,
+                      const void *source_values, const int32_t *positions,
+                      size_t count, size_t max_positions, int position,
+                      int cache_rows, int kv_heads, int head_dim,
+                      int cache_head_dim, int kv16) {
+    if (!keys || !values || !source_keys || !source_values || !positions ||
+        count > max_positions || position < 0 || cache_rows < 1 ||
+        kv_heads < 1 || head_dim < 1 || cache_head_dim < 1 ||
+        (size_t)kv_heads > SIZE_MAX / (size_t)head_dim ||
+        max_positions > SIZE_MAX / ((size_t)kv_heads * (size_t)head_dim) / sizeof(float))
+        return 0;
+    const size_t width = (size_t)kv_heads * (size_t)head_dim;
+    for (size_t j = 0; j < count; ++j) {
+        int t = positions[j];
+        if (t < 0 || t > position) return 0;
+        for (int h = 0; h < kv_heads; ++h) {
+            size_t src = ((size_t)h * (size_t)cache_rows + (size_t)(t % cache_rows)) * (size_t)cache_head_dim;
+            size_t dst = j * width + (size_t)h * (size_t)head_dim;
+            if (kv16) {
+                kv16_unpack(keys + dst, (const uint16_t *)source_keys + src, head_dim);
+                kv16_unpack(values + dst, (const uint16_t *)source_values + src, head_dim);
+            } else {
+                memcpy(keys + dst, (const float *)source_keys + src, (size_t)head_dim * sizeof(float));
+                memcpy(values + dst, (const float *)source_values + src, (size_t)head_dim * sizeof(float));
+            }
+        }
+    }
+    memset(keys + count * width, 0, (max_positions - count) * width * sizeof(float));
+    memset(values + count * width, 0, (max_positions - count) * width * sizeof(float));
+    return 1;
+}
 
 static int kolibri1_route_error(char *error, size_t cap, const char *message) {
     if (error && cap) snprintf(error, cap, "%s", message);

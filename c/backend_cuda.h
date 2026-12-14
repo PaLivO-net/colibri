@@ -261,6 +261,15 @@ COLI_CUDA_DLLEXPORT int coli_cuda_vision_attention(int device, float *out, const
 COLI_CUDA_DLLEXPORT int coli_cuda_kolibri_attention(int device, float *out,
         const float *q, const float *k, const float *v, const int32_t *counts,
         int S, int H, int KVH, int D, int max_positions, float scale);
+typedef struct {
+    double setup_ms, upload_ms, launch_ms, download_wait_ms;
+    int available;
+} ColiCudaKolibriProfile;
+/* Optional on older DLLs; these are host elapsed times, not GPU event timings. */
+COLI_CUDA_DLLEXPORT int coli_cuda_kolibri_attention_profiled(int device, float *out,
+        const float *q, const float *k, const float *v, const int32_t *counts,
+        int S, int H, int KVH, int D, int max_positions, float scale,
+        ColiCudaKolibriProfile *profile);
 /* This backend provides the operation; the device and call can still fail. */
 int coli_cuda_kolibri_attention_available(void);
 

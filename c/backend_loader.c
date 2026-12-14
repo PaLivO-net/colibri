@@ -119,6 +119,10 @@ typedef int            (*fn_vision_attention)(int device, float *out, const floa
 typedef int            (*fn_kolibri_attention)(int device, float *out, const float *q,
                                                 const float *k, const float *v, const int32_t *counts,
                                                 int S, int H, int KVH, int D, int max_positions, float scale);
+typedef int            (*fn_kolibri_attention_profiled)(int device, float *out, const float *q,
+                                                const float *k, const float *v, const int32_t *counts,
+                                                int S, int H, int KVH, int D, int max_positions, float scale,
+                                                ColiCudaKolibriProfile *profile);
 typedef int            (*fn_vision_linear)(int device, float *y, const float *x, const float *w, int S, int I, int O);
 typedef int            (*fn_vision_blocks)(int device, float *x, int n, int heads, int D, int inter, float eps,
                                            const float *cos_t, const float *sin_t, const ColiCudaVisBlock *blocks, int count);
@@ -222,6 +226,7 @@ static struct {
     fn_matmul_mxfp4    matmul_mxfp4;
     fn_vision_attention vision_attention;
     fn_kolibri_attention kolibri_attention;
+    fn_kolibri_attention_profiled kolibri_attention_profiled;
     fn_vision_linear vision_linear;
     fn_vision_blocks vision_blocks;
     fn_expert_mxfp4    expert_mxfp4;
@@ -1498,6 +1503,7 @@ static int coli_cuda_load(void){
     RESOLVE_OPT(tensor_upload_rows, fn_tensor_upload_rows)
     RESOLVE_OPT(vision_attention, fn_vision_attention)
     RESOLVE_OPT(kolibri_attention, fn_kolibri_attention)
+    RESOLVE_OPT(kolibri_attention_profiled, fn_kolibri_attention_profiled)
     RESOLVE_OPT(vision_linear, fn_vision_linear)
     RESOLVE_OPT(vision_blocks, fn_vision_blocks)
     RESOLVE_OPT(expert_mxfp4,   fn_expert_mxfp4)
@@ -1806,6 +1812,18 @@ int coli_cuda_kolibri_attention(int device, float *out, const float *q, const fl
 
 int coli_cuda_kolibri_attention_available(void) {
     return g_cuda.available && g_cuda.kolibri_attention != NULL;
+}
+
+int coli_cuda_kolibri_attention_profiled(int device, float *out, const float *q, const float *k,
+        const float *v, const int32_t *counts, int S, int H, int KVH, int D,
+        int max_positions, float scale, ColiCudaKolibriProfile *profile) {
+    if (profile) memset(profile, 0, sizeof(*profile));
+    if (!g_cuda.available) return 0;
+    if (g_cuda.kolibri_attention_profiled)
+        return g_cuda.kolibri_attention_profiled(device, out, q, k, v, counts, S, H, KVH, D,
+                                                 max_positions, scale, profile);
+    return coli_cuda_kolibri_attention(device, out, q, k, v, counts, S, H, KVH, D,
+                                      max_positions, scale);
 }
 
 int coli_cuda_vision_linear(int device, float *y, const float *x, const float *w, int S, int I, int O){

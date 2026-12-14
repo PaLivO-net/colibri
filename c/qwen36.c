@@ -1423,6 +1423,7 @@ typedef struct {
     const int32_t *kolibri_sparse_pos;
     const size_t *kolibri_sparse_count;
     size_t kolibri_sparse_stride;
+    Kolibri1PackWorkspace kolibri_pack;
 #ifdef QWEN36_METAL_GRAPH
     int metal_graph;                /* the forward runs as the Metal graph */
     struct Qwen36Graph *graph;
@@ -1658,6 +1659,8 @@ enum { AT_QKV, AT_PREPARE, AT_ROUTE, AT_GPU, AT_CPU_WIN, AT_CPU_FULL,
        AT_POST, AT_OUT, AT_COUNT };
 static double g_attn_sub[2][AT_COUNT], g_attn_gpu_pack[2], g_attn_gpu_call[2];
 static unsigned long g_attn_calls[2], g_attn_gpu_batches[2];
+static ColiCudaKolibriProfile g_attn_gpu_detail[2];
+static unsigned long g_attn_gpu_profiled[2];
 static void tm_attn_next(int S, int part, double *start) {
     double end = tm_now();
     g_attn_sub[S == 1 ? 0 : 1][part] += end - *start;
@@ -1714,6 +1717,16 @@ static void tm_report(void){
             fprintf(stderr,"[timers] attention %s gpu-attempt detail (host %s): pack %.2f | gpu-call %.2f (%lu batches)\n",
                     p ? "prefill" : "decode", p ? "ms" : "ms/token",
                     g_attn_gpu_pack[p]/div, g_attn_gpu_call[p]/div, g_attn_gpu_batches[p]);
+        if (g_attn_gpu_profiled[p]) {
+            ColiCudaKolibriProfile *g = &g_attn_gpu_detail[p];
+            fprintf(stderr,"[timers] attention %s gpu-call breakdown (host %s): setup %.2f | upload %.2f | launch %.2f | download+wait %.2f (%lu/%lu batches)\n",
+                    p ? "prefill" : "decode", p ? "ms" : "ms/token",
+                    g->setup_ms/div, g->upload_ms/div, g->launch_ms/div,
+                    g->download_wait_ms/div, g_attn_gpu_profiled[p], g_attn_gpu_batches[p]);
+        } else if (g_attn_gpu_batches[p]) {
+            fprintf(stderr,"[timers] attention %s gpu-call breakdown unavailable in backend\n",
+                    p ? "prefill" : "decode");
+        }
     }
 }
 static inline float *falloc(int64_t n) { return coli_falloc(n); }
@@ -6961,6 +6974,8 @@ static int kolibri1_cuda_attention(Model *m, int source, const float *query,
     const int H = m->c.q_heads, KV = m->c.kv_heads, hd = m->c.head_dim;
     const int batch_rows = 32;
     const Q36Row *mr = m->mux_rows;
+    const int cache_rows = q36_kv_rows(m, source);
+    const int kv16 = q36_kv16();
     for (int base = 0; base < S; base += batch_rows) {
         double pack_start = timed ? tm_now() : 0;
         const int rows = S - base < batch_rows ? S - base : batch_rows;
@@ -6978,13 +6993,12 @@ static int kolibri1_cuda_attention(Model *m, int source, const float *query,
         elements *= (size_t)KV;
         if (elements > SIZE_MAX / (size_t)hd / sizeof(float)) return 0;
         elements *= (size_t)hd;
-        int32_t *counts = malloc((size_t)rows * sizeof(*counts));
-        float *keys = calloc(elements, sizeof(*keys));
-        float *values = calloc(elements, sizeof(*values));
-        if (!counts || !keys || !values) {
-            free(counts); free(keys); free(values);
+        int32_t counts[32];
+        if (!kolibri1_pack_reserve(&m->kolibri_pack, elements)) {
+            fprintf(stderr, "[qwen36] unable to allocate Kolibri GPU packing workspace; using CPU attention\n");
             return 0;
         }
+        float *keys = m->kolibri_pack.keys, *values = m->kolibri_pack.values;
 
         int packed_ok = 1;
         for (int r = 0; r < rows && packed_ok; ++r) {
@@ -6995,34 +7009,36 @@ static int kolibri1_cuda_attention(Model *m, int source, const float *query,
             void *V = mr ? mr[s].seq->V[source] : m->V[source];
             const int32_t *selected = m->kolibri_sparse_pos + (size_t)s * m->kolibri_sparse_stride;
             counts[r] = (int32_t)count;
-            if (pos < 0 || !K || !V) { packed_ok = 0; break; }
-            for (size_t j = 0; j < count; ++j) {
-                const int t = selected[j];
-                if (t < 0 || t > pos) { packed_ok = 0; break; }
-                for (int kvh = 0; kvh < KV; ++kvh) {
-                    const int64_t off = q36_kv_at(m, source, kvh, t);
-                    const size_t dst = ((size_t)r * max_positions + j) * KV * hd + (size_t)kvh * hd;
-                    for (int d = 0; d < hd; ++d) {
-                        keys[dst + d] = q36_kv_read(K, off + d);
-                        values[dst + d] = q36_kv_read(V, off + d);
-                    }
-                }
-            }
+            const size_t offset = (size_t)r * max_positions * (size_t)KV * (size_t)hd;
+            packed_ok = kolibri1_pack_row(keys + offset, values + offset, K, V,
+                                          selected, count, max_positions, pos,
+                                          cache_rows, KV, hd, m->c.k_head_dim, kv16);
         }
+        if (!packed_ok)
+            fprintf(stderr, "[qwen36] invalid Kolibri GPU packing input; using CPU attention\n");
         int ok = 0;
         if (packed_ok) {
+            ColiCudaKolibriProfile profile = {0};
             double call_start = timed ? tm_now() : 0;
             if (timed) g_attn_gpu_pack[phase] += call_start - pack_start;
             ok = kolibri1_gpu_attention(
                 ctx + (int64_t)base * H * hd,
                 query + (int64_t)base * H * hd, keys, values, counts,
-                rows, H, KV, hd, (int)max_positions, 1.0f / sqrtf((float)hd));
+                rows, H, KV, hd, (int)max_positions, 1.0f / sqrtf((float)hd),
+                timed ? &profile : NULL);
             if (timed) {
                 g_attn_gpu_call[phase] += tm_now() - call_start;
                 g_attn_gpu_batches[phase]++;
+                if (ok && profile.available) {
+                    ColiCudaKolibriProfile *g = &g_attn_gpu_detail[phase];
+                    g->setup_ms += profile.setup_ms;
+                    g->upload_ms += profile.upload_ms;
+                    g->launch_ms += profile.launch_ms;
+                    g->download_wait_ms += profile.download_wait_ms;
+                    g_attn_gpu_profiled[phase]++;
+                }
             }
         }
-        free(counts); free(keys); free(values);
         if (!ok) return 0;
     }
     return 1;
@@ -13872,6 +13888,7 @@ static void qwen36_segment_model_destroy(Qwen36SegmentEngine *engine) {
         free(cache->slot_by_expert); free(cache->slots);
     }
     free(model->attn_sc);
+    kolibri1_pack_free(&model->kolibri_pack);
     free(model->attn_sc_grp); model->attn_sc_grp = NULL; model->attn_sc_grp_cap = 0;
     free(model->seen); free(model->is_queued); free(model->is_pinned);
     free(model->momentum_logits); free(model->freq);
