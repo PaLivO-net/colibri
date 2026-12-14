@@ -113,7 +113,7 @@ python3 c/tools/benchmark_kolibri1.py /path/to/model.gguf --backend cuda
 ```
 
 Use `--backend hip` for HIP. By default this runs all three modes three times,
-with at least 640 prompt tokens and 64 generated tokens per run. It can take a
+with at least 640 prompt tokens and 512 generated tokens per run. It can take a
 long time and substantial memory; use `--repeats`, `--min-tokens` and
 `--new-tokens` to adjust the workload. Runs rotate the order, reuse the exact
 same prompt and write individual logs to the printed artifacts directory.

@@ -71,7 +71,7 @@ def main():
     parser.add_argument("model", type=Path, help="local Kolibri GGUF")
     parser.add_argument("--backend", choices=("cuda", "hip"), required=True)
     parser.add_argument("--min-tokens", type=int, default=640)
-    parser.add_argument("--new-tokens", type=int, default=64)
+    parser.add_argument("--new-tokens", type=int, default=512)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--profile", action="store_true",
                         help="report engine phase and GPU-tier wait timers (not a CUDA timeline)")
