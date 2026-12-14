@@ -56,6 +56,15 @@ def parse_result(log, mode, prompt_tokens, requested):
     return ttft, decode_seconds, decode_tokens, hits
 
 
+def profile_lines(log, mode):
+    lines = [line for line in log.splitlines()
+             if line.startswith("[timers]") and not line.startswith("[timers] window:")]
+    if not any(line.startswith("[timers] decode:") for line in lines) or not any(
+            line.startswith("[timers] prefill:") for line in lines):
+        raise RuntimeError(f"{mode}: requested phase timing report is missing")
+    return lines
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path, help="local Kolibri GGUF")
@@ -63,6 +72,9 @@ def main():
     parser.add_argument("--min-tokens", type=int, default=640)
     parser.add_argument("--new-tokens", type=int, default=64)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--profile", action="store_true",
+                        help="report engine phase and GPU-tier wait timers (not a CUDA timeline)")
+    parser.add_argument("--threads", type=int, help="fix the OpenMP thread count for all runs")
     args = parser.parse_args()
     if sys.platform != "linux":
         parser.error("Linux or WSL is required")
@@ -70,6 +82,8 @@ def main():
         parser.error(f"model file does not exist: {args.model}")
     if args.min_tokens < 137 or args.new_tokens < 2 or args.repeats < 1:
         parser.error("--min-tokens must be >= 137, --new-tokens >= 2 and --repeats >= 1")
+    if args.threads is not None and args.threads < 1:
+        parser.error("--threads must be >= 1")
     if args.min_tokens + args.new_tokens > 262144:
         parser.error("prompt and generation exceed the engine context limit")
 
@@ -84,6 +98,12 @@ def main():
     env.update({"COLI_VULKAN": "0", "COLI_METAL": "0", "COLI_LOOKUP": "0",
                 "Q36_MTP": "0", "Q36_STOP_EOS": "0", "NOSTREAM": "1",
                 "QT_NO_WARMSTART": "1", "CACHE_ROUTE": "0"})
+    if args.profile:
+        env["COLI_TIMERS"] = "1"
+    if args.threads is not None:
+        env.pop("COLI_OMP_TEAM_AUTO", None)
+        env.update({"OMP_NUM_THREADS": str(args.threads), "OMP_DYNAMIC": "FALSE",
+                    "COLI_OMP_PROBE": "0"})
     build = ["make", "-C", str(C_DIR), f"CUDA={int(args.backend == 'cuda')}",
              f"HIP={int(args.backend == 'hip')}"]
     run_logged(build + ["qwen36", "tests/test_kolibri1_kernels"], env, work / "build.log")
@@ -111,6 +131,10 @@ def main():
     print(f"\nPrompt: {tokens} tokens; output: {args.new_tokens} tokens; "
           f"repeats: {args.repeats}. EOS stopping and speculative decoding disabled.", flush=True)
     print("Every run starts a new process with VRAM warmstart disabled; OS file cache may remain warm.", flush=True)
+    if args.threads is not None:
+        print(f"OpenMP threads: {args.threads} per run.", flush=True)
+    if args.profile:
+        print("Phase timers enabled: host elapsed times, not a complete GPU kernel/transfer profile.", flush=True)
     results = {mode: [] for mode in ("cpu", "gpu", "hybrid")}
     modes = list(results)
     for repetition in range(args.repeats):
@@ -126,6 +150,8 @@ def main():
             print(f"{mode} run {repetition + 1}: TTFT {ttft:.3f}s; "
                   f"decode {count / seconds:.2f} tok/s ({count} tokens in {seconds:.3f}s)"
                   + (f"; GPU expert hits/misses {hits[0]}/{hits[1]}, uploads {hits[2]}" if hits else ""), flush=True)
+            if args.profile:
+                print("\n".join(profile_lines(log, mode)), flush=True)
 
     print("\nMedians (TTFT includes prompt processing; decode excludes the first token):")
     for mode, runs in results.items():

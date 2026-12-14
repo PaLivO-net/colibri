@@ -133,6 +133,26 @@ Lossy cache-aware routing is disabled for this comparison.
 Other environment settings, such as thread counts and VRAM limits, are
 inherited and should be kept consistent across benchmark invocations.
 
+For phase diagnostics and a fixed OpenMP thread count, for example:
+
+```sh
+python3 c/tools/benchmark_kolibri1.py /path/to/model.gguf --backend cuda --profile --threads 4 --repeats 1
+```
+
+`--profile` enables `COLI_TIMERS=1` for every mode and prints the engine's
+prefill and decode phase timings and, when available, expert-tier issue,
+CPU-miss and take timings. The complete reports are also in each run's log.
+These are host-side elapsed times, may include waiting and overlap, and
+shared/router are subsets of MoE. They are not a complete GPU profile or a
+breakdown of GPU kernel and transfer durations. Asynchronous expert-group
+calls are not timed by `COLI_CUDA_PROFILE`; use a CUDA profiler for a GPU
+timeline. Instrumentation may affect throughput, so compare normal performance
+using runs without `--profile`.
+
+`--threads` sets the OpenMP count consistently across runs and disables the
+automatic thread-count probe; omit it to retain the existing environment and
+automatic selection. It does not fix unrelated system load or thread scheduling.
+
 TTFT is measured from the generation start until the first token is selected,
 including prompt processing (not model loading). Decode throughput uses the
 remaining generated tokens divided by elapsed time from first-token selection

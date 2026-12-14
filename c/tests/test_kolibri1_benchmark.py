@@ -31,6 +31,7 @@ class BenchmarkTest(unittest.TestCase):
         self.artifacts.mkdir()
         self.runs = []
         self.kernel = benchmark.KERNEL_MARKER
+        self.include_timers = True
 
     def run_logged(self, command, env, log):
         if log.name == "import.log":
@@ -52,17 +53,23 @@ class BenchmarkTest(unittest.TestCase):
                            "[qtier] decode VRAM hit rate: 50.0 % (5 hits, 5 misses after the prefill)\n")
             if mode == "hybrid":
                 result += "Kolibri experimental prefill: batched CPU experts\n"
+            if env.get("COLI_TIMERS") == "1" and self.include_timers:
+                result += ("[timers] decode: 3 tokens  (shared/router are subsets of moe_total)\n"
+                           "[timers]   moe_total      600.0 ms  200.00 ms/token\n"
+                           "[timers]   qtier: issue 1.00 | cpu-miss 2.00 | take 3.00 ms/token\n"
+                           "[timers] prefill: 650 tokens  dn=0 attn=10 moe=100(sh=0 rt=1) head=1 ms\n")
             return result
         return ""
 
-    def run_main(self):
+    def run_main(self, *extra):
         with mock.patch.object(sys, "argv", ["benchmark", str(self.model), "--backend", "cuda",
-                                            "--new-tokens", "4", "--repeats", "3"]), \
+                                            "--new-tokens", "4", "--repeats", "3", *extra]), \
              mock.patch.object(benchmark.tempfile, "mkdtemp", return_value=str(self.artifacts)), \
              mock.patch.object(benchmark, "run_logged", side_effect=self.run_logged), \
              mock.patch.object(benchmark, "make_prompt", return_value=650), \
              mock.patch.dict(os.environ, {"COLI_PLACE": "experts=cpu", "Q36_KOLIBRI_CPU_PREFILL": "1",
-                                         "DUMP": "unwanted.bin", "COLI_DFLASH": "draft"}), \
+                                         "DUMP": "unwanted.bin", "COLI_DFLASH": "draft",
+                                         "COLI_OMP_TEAM_AUTO": "1"}), \
              contextlib.redirect_stdout(io.StringIO()) as output:
             benchmark.main()
             return output.getvalue()
@@ -85,6 +92,29 @@ class BenchmarkTest(unittest.TestCase):
         self.assertIn("cpu: TTFT 2.000s; decode 2.00 tok/s", output)
         self.assertIn("GPU expert hits/misses 5/5", output)
         self.assertEqual(len({r[2] for r in self.runs}), 9)
+
+    def test_profile_and_fixed_threads_apply_to_all_modes(self):
+        output = self.run_main("--profile", "--threads", "4")
+        for _, env, _ in self.runs:
+            self.assertEqual(env["COLI_TIMERS"], "1")
+            self.assertEqual(env["OMP_NUM_THREADS"], "4")
+            self.assertEqual(env["OMP_DYNAMIC"], "FALSE")
+            self.assertEqual(env["COLI_OMP_PROBE"], "0")
+            self.assertNotIn("COLI_OMP_TEAM_AUTO", env)
+            self.assertNotIn("COLI_CUDA_PROFILE", env)
+        self.assertEqual(output.count("[timers] decode:"), 9)
+        self.assertEqual(output.count("[timers] prefill:"), 9)
+        self.assertIn("[timers]   qtier: issue", output)
+        self.assertIn("not a complete GPU kernel/transfer profile", output)
+
+    def test_missing_requested_profile_fails(self):
+        self.include_timers = False
+        with self.assertRaisesRegex(RuntimeError, "phase timing report is missing"):
+            self.run_main("--profile")
+
+    def test_invalid_threads_are_rejected(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.run_main("--threads", "0")
 
     def test_kernel_skip_fails_before_inference(self):
         self.kernel = "skipped"

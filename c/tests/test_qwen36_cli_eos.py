@@ -33,6 +33,7 @@ class Qwen36CliEosTest(unittest.TestCase):
                 "Q36_STOP_EOS": "1",
                 "Q36_EOS": "-1",
                 "NOSTREAM": "1",
+                "COLI_TIMERS": "1",
                 "DUMP": str(dump),
             }
 
@@ -56,6 +57,8 @@ class Qwen36CliEosTest(unittest.TestCase):
             self.assertIsNotNone(timing)
             self.assertEqual((int(timing[1]), int(timing[4])), (8, 7))
             self.assertGreater(float(timing[3]), 0)
+            self.assertIn("[timers] decode:", baseline.stderr)
+            self.assertIn("[timers] prefill:", baseline.stderr)
 
             # Stop on the first token, then on the first token distinct from it.
             stop_index = next((i for i in range(1, len(tokens))
