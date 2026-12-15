@@ -66,6 +66,27 @@ int kolibri1_gpu_attention_cached(const void *owner, int source, float *out, con
 #endif
 }
 
+int kolibri1_gpu_attention_project_cached(const void *owner, int source,
+                                  ColiCudaTensor *o_proj, int output_dim, float *out, const float *q,
+                                  const void *keys, const void *values, const int32_t *positions,
+                                  int count, int pos, int cache_rows, int cache_dim,
+                                  int heads, int kv_heads, int head_dim, int kv16, float scale,
+                                  ColiCudaKolibriProfile *profile) {
+#ifdef COLI_CUDA
+    int device = qt_primary_device();
+    if (device < 0 || !o_proj) return 0;
+    return coli_cuda_kolibri_attention_project_cached(device, owner, source, o_proj,
+            output_dim, out, q,
+            keys, values, positions, count, pos, cache_rows, cache_dim, heads, kv_heads,
+            head_dim, kv16, scale, profile);
+#else
+    (void)owner; (void)source; (void)o_proj; (void)output_dim; (void)out; (void)q; (void)keys; (void)values;
+    (void)positions; (void)count; (void)pos; (void)cache_rows; (void)cache_dim;
+    (void)heads; (void)kv_heads; (void)head_dim; (void)kv16; (void)scale; (void)profile;
+    return 0;
+#endif
+}
+
 int kolibri1_gpu_route_scores_cached(const void *owner, int source, const float *q,
                                      const void *keys, const void *values, float *scores,
                                      int pos, int cache_rows, int cache_dim, int kv_heads,

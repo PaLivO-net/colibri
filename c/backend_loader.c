@@ -127,6 +127,10 @@ typedef int            (*fn_kolibri_attention_cached)(int, const void *, int, fl
                                                 const void *, const void *, const int32_t *,
                                                 int, int, int, int, int, int, int, int, float,
                                                 ColiCudaKolibriProfile *);
+typedef int            (*fn_kolibri_attention_project_cached)(int, const void *, int, ColiCudaTensor *,
+                                                int, float *, const float *, const void *, const void *,
+                                                const int32_t *, int, int, int, int, int, int, int,
+                                                int, float, ColiCudaKolibriProfile *);
 typedef void           (*fn_kolibri_cache_release)(const void *);
 typedef int            (*fn_vision_linear)(int device, float *y, const float *x, const float *w, int S, int I, int O);
 typedef int            (*fn_vision_blocks)(int device, float *x, int n, int heads, int D, int inter, float eps,
@@ -233,6 +237,7 @@ static struct {
     fn_kolibri_attention kolibri_attention;
     fn_kolibri_attention_profiled kolibri_attention_profiled;
     fn_kolibri_attention_cached kolibri_attention_cached;
+    fn_kolibri_attention_project_cached kolibri_attention_project_cached;
     fn_kolibri_cache_release kolibri_cache_release;
     fn_vision_linear vision_linear;
     fn_vision_blocks vision_blocks;
@@ -1512,6 +1517,7 @@ static int coli_cuda_load(void){
     RESOLVE_OPT(kolibri_attention, fn_kolibri_attention)
     RESOLVE_OPT(kolibri_attention_profiled, fn_kolibri_attention_profiled)
     RESOLVE_OPT(kolibri_attention_cached, fn_kolibri_attention_cached)
+    RESOLVE_OPT(kolibri_attention_project_cached, fn_kolibri_attention_project_cached)
     RESOLVE_OPT(kolibri_cache_release, fn_kolibri_cache_release)
     RESOLVE_OPT(vision_linear, fn_vision_linear)
     RESOLVE_OPT(vision_blocks, fn_vision_blocks)
@@ -1844,6 +1850,18 @@ int coli_cuda_kolibri_attention_cached(int device, const void *owner, int source
     return g_cuda.kolibri_attention_cached(device, owner, source, out, q, keys, values,
                                            positions, count, pos, cache_rows, cache_dim,
                                            H, KVH, D, kv16, scale, profile);
+}
+
+int coli_cuda_kolibri_attention_project_cached(int device, const void *owner, int source,
+        ColiCudaTensor *o_proj, int output_dim, float *out, const float *q, const void *keys,
+        const void *values, const int32_t *positions, int count, int pos, int cache_rows,
+        int cache_dim, int H, int KVH, int D, int kv16, float scale,
+        ColiCudaKolibriProfile *profile) {
+    if (!g_cuda.available || !g_cuda.kolibri_attention_project_cached ||
+        !g_cuda.kolibri_cache_release) return 0;
+    return g_cuda.kolibri_attention_project_cached(device, owner, source, o_proj, output_dim, out, q,
+            keys, values, positions, count, pos, cache_rows, cache_dim, H, KVH, D,
+            kv16, scale, profile);
 }
 
 void coli_cuda_kolibri_cache_release(const void *owner) {

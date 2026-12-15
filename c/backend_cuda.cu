@@ -31,6 +31,7 @@ static_assert(FP8_BLOCK == 128, "fmt=8 on-disk containers carry ceil(dim/128)-ed
 #include <cstring>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <mutex>
 #include <type_traits>
 #include <vector>
@@ -100,6 +101,8 @@ struct ColiCudaTensor {
     int ragged_count;
 };
 
+static int tensor_gemm_async(ColiCudaTensor *, float *, const float *, int, void *);
+
 /* The chain can attest adjacent operations. Standalone callers retain the five-argument entry. */
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
 namespace qwen36_cuda {
@@ -152,9 +155,10 @@ typedef struct {
      * qt_issue and qt_take. Sharing x/y there overwrote the group's input and
      * output mid-flight (silent, output-only corruption, no CUDA error). */
     float *dx, *dy; size_t dx_cap, dy_cap;
-    float *kolibri_q, *kolibri_k, *kolibri_v, *kolibri_out, *kolibri_route_scores;
+    float *kolibri_q, *kolibri_k, *kolibri_v, *kolibri_out, *kolibri_projected, *kolibri_route_scores;
     int *kolibri_counts, *kolibri_indices;
-    size_t kolibri_q_cap, kolibri_k_cap, kolibri_v_cap, kolibri_out_cap, kolibri_counts_cap, kolibri_indices_cap;
+    size_t kolibri_q_cap, kolibri_k_cap, kolibri_v_cap, kolibri_out_cap, kolibri_projected_cap;
+    size_t kolibri_counts_cap, kolibri_indices_cap;
     size_t kolibri_route_scores_cap;
     cudaStream_t kolibri_stream;
     float *kolibri_host_out, *kolibri_host_route_scores;
@@ -2071,6 +2075,7 @@ extern "C" void coli_cuda_shutdown(void) {
         if (ctx->kolibri_k) cudaFree(ctx->kolibri_k);
         if (ctx->kolibri_v) cudaFree(ctx->kolibri_v);
         if (ctx->kolibri_out) cudaFree(ctx->kolibri_out);
+        if (ctx->kolibri_projected) cudaFree(ctx->kolibri_projected);
         if (ctx->kolibri_counts) cudaFree(ctx->kolibri_counts);
         if (ctx->kolibri_indices) cudaFree(ctx->kolibri_indices);
         if (ctx->kolibri_route_scores) cudaFree(ctx->kolibri_route_scores);
@@ -2115,10 +2120,12 @@ extern "C" void coli_cuda_shutdown(void) {
         ctx->x = ctx->y = ctx->gate = ctx->up = nullptr;
         ctx->dx = ctx->dy = nullptr; ctx->dx_cap = ctx->dy_cap = 0;
         ctx->kolibri_q = ctx->kolibri_k = ctx->kolibri_v = ctx->kolibri_out = nullptr;
+        ctx->kolibri_projected = nullptr;
         ctx->kolibri_route_scores = nullptr;
         ctx->kolibri_counts = ctx->kolibri_indices = nullptr;
         ctx->kolibri_q_cap = ctx->kolibri_k_cap = ctx->kolibri_v_cap = 0;
         ctx->kolibri_out_cap = ctx->kolibri_counts_cap = ctx->kolibri_indices_cap = 0;
+        ctx->kolibri_projected_cap = 0;
         ctx->kolibri_route_scores_cap = 0;
         ctx->kolibri_stream = nullptr;
         ctx->kolibri_host_out = nullptr;
@@ -3181,7 +3188,8 @@ extern "C" int coli_cuda_kolibri_route_scores_cached(int device, const void *own
     return 1;
 }
 
-extern "C" int coli_cuda_kolibri_attention_cached(int device, const void *owner, int source,
+static int kolibri_attention_cached_impl(int device, const void *owner, int source,
+        ColiCudaTensor *o_proj,
         float *out, const float *q, const void *keys, const void *values,
         const int32_t *positions, int count, int pos, int cache_rows, int cache_dim,
         int H, int KVH, int D, int kv16, float scale, ColiCudaKolibriProfile *profile) {
@@ -3191,7 +3199,9 @@ extern "C" int coli_cuda_kolibri_attention_cached(int device, const void *owner,
     if (fault_injected() || !owner || !out || !q || !keys || !values || !positions ||
         source < 0 || count < 1 || pos < 0 || pos >= cache_rows || count > pos + 1 ||
         H < 1 || KVH < 1 || H % KVH || D < 1 || D > 256 || D % 16 ||
-        cache_dim < D || (kv16 != 0 && kv16 != 1)) return 0;
+        cache_dim < D || (kv16 != 0 && kv16 != 1) ||
+        (o_proj && (o_proj->device != device || (int64_t)o_proj->I != (int64_t)H * D ||
+                    o_proj->O < 1 || o_proj->O > INT_MAX / (int)sizeof(float))) return 0;
     for (int j = 0; j < count; ++j)
         if (positions[j] < 0 || positions[j] > pos) return 0;
     std::lock_guard<std::mutex> lock(g_kolibri_mirrors_mutex);
@@ -3218,10 +3228,12 @@ extern "C" int coli_cuda_kolibri_attention_cached(int device, const void *owner,
         }
     }
     const size_t qbytes = (size_t)H * D * sizeof(float);
+    const size_t result_bytes = o_proj ? (size_t)o_proj->O * sizeof(float) : qbytes;
     void *indices = ctx->kolibri_indices, *counts_dev = ctx->kolibri_counts;
     if (!reserve(&ctx->kolibri_q, &ctx->kolibri_q_cap, qbytes) ||
         !reserve(&ctx->kolibri_out, &ctx->kolibri_out_cap, qbytes) ||
-        !reserve_pinned(&ctx->kolibri_host_out, &ctx->kolibri_host_out_cap, qbytes) ||
+        (o_proj && !reserve(&ctx->kolibri_projected, &ctx->kolibri_projected_cap, result_bytes)) ||
+        !reserve_pinned(&ctx->kolibri_host_out, &ctx->kolibri_host_out_cap, result_bytes) ||
         !reserve_bytes(&indices, &ctx->kolibri_indices_cap, (size_t)count * sizeof(int)) ||
         !reserve_bytes(&counts_dev, &ctx->kolibri_counts_cap, sizeof(int))) {
         (void)cuda_ok(cudaStreamSynchronize(stream), "Kolibri attention workspace failure synchronize");
@@ -3251,13 +3263,19 @@ extern "C" int coli_cuda_kolibri_attention_cached(int device, const void *owner,
         (void)cuda_ok(cudaStreamSynchronize(stream), "Kolibri launch failure synchronize");
         return 0;
     }
+    if (o_proj && !tensor_gemm_async(o_proj, ctx->kolibri_projected, ctx->kolibri_out, 1, stream)) {
+        (void)cuda_ok(cudaStreamSynchronize(stream), "Kolibri projection failure synchronize");
+        return 0;
+    }
     if (profile) {
         auto now = Clock::now();
         profile->launch_ms = std::chrono::duration<double, std::milli>(now - start).count();
         start = now;
     }
-    if (!cuda_ok(cudaMemcpyAsync(ctx->kolibri_host_out, ctx->kolibri_out, qbytes,
-                                cudaMemcpyDeviceToHost, stream), "Kolibri context download")) {
+    const float *result_device = o_proj ? ctx->kolibri_projected : ctx->kolibri_out;
+    if (!cuda_ok(cudaMemcpyAsync(ctx->kolibri_host_out, result_device, result_bytes,
+                                cudaMemcpyDeviceToHost, stream),
+                 o_proj ? "Kolibri projected output download" : "Kolibri context download")) {
         (void)cuda_ok(cudaStreamSynchronize(stream), "Kolibri download failure synchronize");
         return 0;
     }
@@ -3266,8 +3284,26 @@ extern "C" int coli_cuda_kolibri_attention_cached(int device, const void *owner,
         profile->download_wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         profile->available = 1;
     }
-    std::memcpy(out, ctx->kolibri_host_out, qbytes);
+    std::memcpy(out, ctx->kolibri_host_out, result_bytes);
     return 1;
+}
+
+extern "C" int coli_cuda_kolibri_attention_cached(int device, const void *owner, int source,
+        float *out, const float *q, const void *keys, const void *values,
+        const int32_t *positions, int count, int pos, int cache_rows, int cache_dim,
+        int H, int KVH, int D, int kv16, float scale, ColiCudaKolibriProfile *profile) {
+    return kolibri_attention_cached_impl(device, owner, source, nullptr, out, q, keys, values,
+            positions, count, pos, cache_rows, cache_dim, H, KVH, D, kv16, scale, profile);
+}
+
+extern "C" int coli_cuda_kolibri_attention_project_cached(int device, const void *owner,
+        int source, ColiCudaTensor *o_proj, int output_dim, float *out, const float *q, const void *keys,
+        const void *values, const int32_t *positions, int count, int pos, int cache_rows,
+        int cache_dim, int H, int KVH, int D, int kv16, float scale,
+        ColiCudaKolibriProfile *profile) {
+    if (!o_proj || o_proj->O != output_dim) return 0;
+    return kolibri_attention_cached_impl(device, owner, source, o_proj, out, q, keys, values,
+            positions, count, pos, cache_rows, cache_dim, H, KVH, D, kv16, scale, profile);
 }
 
 /* ---- gated delta layer on the device (see backend_cuda.h) ---------------- */

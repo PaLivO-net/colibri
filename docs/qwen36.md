@@ -59,9 +59,15 @@ on the CPU. Before scoring, the CPU checks the mirrored KV rows through the
 current position and uploads changed rows; this adds work proportional to the
 context length. Prefill, multiplexed rows and indexer layers use the existing CPU
 router. Older backends and unavailable GPU route calls fall back to CPU.
-The full CUDA layer chain, Vulkan and Metal sparse attention are not implemented,
-so those dense chains remain disabled for Kolibri rather than silently bypassing
-sparse attention.
+`COLI_KOLIBRI_GPU_FUSE_O=1` additionally enables an experimental decode-only
+fusion when `COLI_KOLIBRI_GPU_KV=1`: sparse attention feeds a resident `o_proj`
+tensor on the same CUDA stream, so only the projected layer output is copied
+back. This is limited to single-token, non-windowed, non-multiplexed attention
+without an attention output gate; unsupported placement, older backends and
+failed GPU calls retain the existing attention/projection path. The full CUDA
+layer chain and Vulkan/Metal sparse attention are not implemented, so those
+paths remain disabled for Kolibri rather than silently bypassing sparse
+attention.
 
 For Kolibri text-prompt runs, generation stops at the model's end-of-turn
 token or `N_NEW`, whichever comes first. Set `Q36_STOP_EOS=0` to keep generating

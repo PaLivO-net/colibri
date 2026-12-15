@@ -275,6 +275,13 @@ COLI_CUDA_DLLEXPORT int coli_cuda_kolibri_attention_cached(int device, const voi
         int source, float *out, const float *q, const void *keys, const void *values,
         const int32_t *positions, int count, int pos, int cache_rows, int cache_dim,
         int H, int KVH, int D, int kv16, float scale, ColiCudaKolibriProfile *profile);
+/* Decode-only fused sparse attention + resident o_proj. `out` has o_proj->O
+ * floats; only the final projection result crosses back to the host. */
+COLI_CUDA_DLLEXPORT int coli_cuda_kolibri_attention_project_cached(int device,
+        const void *owner, int source, ColiCudaTensor *o_proj, int output_dim, float *out,
+        const float *q, const void *keys, const void *values, const int32_t *positions,
+        int count, int pos, int cache_rows, int cache_dim, int H, int KVH, int D,
+        int kv16, float scale, ColiCudaKolibriProfile *profile);
 /* Decode route-score pass over the mirrored KV keys. `q` contains the already
  * NVFP4-rounded routing query [route_heads,D]; scores has pos+1 host floats. */
 COLI_CUDA_DLLEXPORT int coli_cuda_kolibri_route_scores_cached(int device, const void *owner,

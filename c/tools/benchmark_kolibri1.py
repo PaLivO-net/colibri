@@ -167,6 +167,9 @@ def main():
             if (mode != "cpu" and run_env.get("COLI_KOLIBRI_GPU_ROUTE") == "1"
                     and "[CUDA] Kolibri sparse route scoring on GPU;" not in log):
                 raise RuntimeError(f"{mode}: requested GPU sparse route scoring did not activate; see {log_path}")
+            if (mode != "cpu" and run_env.get("COLI_KOLIBRI_GPU_FUSE_O") == "1"
+                    and "[CUDA] Kolibri sparse attention + o_proj fused on GPU" not in log):
+                raise RuntimeError(f"{mode}: requested GPU attention/o_proj fusion did not activate; see {log_path}")
             result = parse_result(log, mode, tokens, args.new_tokens)
             results[label].append(result)
             ttft, seconds, count, hits = result

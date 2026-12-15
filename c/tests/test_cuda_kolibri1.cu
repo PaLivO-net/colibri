@@ -79,6 +79,58 @@ static int test_cached(int device, int half) {
     return 1;
 }
 
+static int test_project_cached(int device) {
+    const int H = 2, KVH = 1, D = 16, R = 5, O = 16;
+    const int positions[] = {0, 2, 4};
+    const int32_t count[] = {3};
+    const float scale = 1.0f / std::sqrt((float)D);
+    std::vector<float> q(H * D), keys(KVH * R * D), values(keys.size()),
+                       packed_k(count[0] * KVH * D), packed_v(packed_k.size()),
+                       context(H * D), output(O), expected(O), row_scales(O, 0.125f);
+    std::vector<int8_t> weights((size_t)O * H * D);
+    for (size_t i = 0; i < q.size(); ++i) q[i] = std::sin((float)i * 0.09f);
+    for (size_t i = 0; i < keys.size(); ++i) {
+        keys[i] = std::cos((float)i * 0.07f) * 0.2f;
+        values[i] = std::sin((float)i * 0.05f);
+    }
+    for (size_t i = 0; i < weights.size(); ++i) weights[i] = (int8_t)((int)(i % 7) - 3);
+    for (int j = 0; j < count[0]; ++j)
+        for (int d = 0; d < D; ++d) {
+            packed_k[(size_t)j * D + d] = keys[(size_t)positions[j] * D + d];
+            packed_v[(size_t)j * D + d] = values[(size_t)positions[j] * D + d];
+        }
+    reference(context.data(), q.data(), packed_k.data(), packed_v.data(), count,
+              1, H, KVH, D, count[0], scale);
+    for (int o = 0; o < O; ++o) {
+        float sum = 0.0f;
+        for (int i = 0; i < H * D; ++i)
+            sum = std::fma(context[i], (float)weights[(size_t)o * H * D + i], sum);
+        expected[o] = sum * row_scales[o];
+    }
+    ColiCudaTensor *o_proj = nullptr;
+    if (!coli_cuda_tensor_upload(&o_proj, weights.data(), row_scales.data(), 1, H * D, O, device)) {
+        std::fprintf(stderr, "Kolibri fused projection tensor upload failed\n");
+        return 0;
+    }
+    int owner = 0;
+    const int ok = coli_cuda_kolibri_attention_project_cached(device, &owner, 0, o_proj, O,
+            output.data(), q.data(), keys.data(), values.data(), positions, count[0], 4,
+            R, D, H, KVH, D, 0, scale, nullptr);
+    coli_cuda_tensor_free(o_proj);
+    coli_cuda_kolibri_cache_release(&owner);
+    if (!ok) {
+        std::fprintf(stderr, "Kolibri fused attention/projection failed\n");
+        return 0;
+    }
+    for (int i = 0; i < O; ++i)
+        if (!std::isfinite(output[i]) || std::fabs(output[i] - expected[i]) > 2e-4f) {
+            std::fprintf(stderr, "Kolibri fused attention/projection mismatch at %d: %.8g vs %.8g\n",
+                         i, output[i], expected[i]);
+            return 0;
+        }
+    return 1;
+}
+
 static int test_route_scores(int device, int half) {
     const int H = 2, KVH = 2, D = 16, R = 12, POS = 5;
     const int AH = H * KVH, P = 2;
@@ -217,7 +269,7 @@ int main() {
             return 1;
         }
     }
-    if (!test_cached(device, 0) || !test_cached(device, 1) ||
+    if (!test_cached(device, 0) || !test_cached(device, 1) || !test_project_cached(device) ||
         !test_route_scores(device, 0) || !test_route_scores(device, 1)) return 1;
     coli_cuda_shutdown();
     std::puts("Kolibri CUDA sparse attention: OK");

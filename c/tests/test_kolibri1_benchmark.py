@@ -33,6 +33,7 @@ class BenchmarkTest(unittest.TestCase):
         self.kernel = benchmark.KERNEL_MARKER
         self.include_timers = True
         self.include_mirror = True
+        self.include_fuse_o = True
         self.warmstart_report = "[qtier] warmstart completed: 3/3 planned experts resident in VRAM\n"
 
     def run_logged(self, command, env, log):
@@ -59,6 +60,8 @@ class BenchmarkTest(unittest.TestCase):
                     result += "[CUDA] Kolibri decode uses experimental GPU KV mirror\n"
                 if env.get("COLI_KOLIBRI_GPU_ROUTE") == "1":
                     result += "[CUDA] Kolibri sparse route scoring on GPU; exact top-k remains on CPU\n"
+                if env.get("COLI_KOLIBRI_GPU_FUSE_O") == "1" and self.include_fuse_o:
+                    result += "[CUDA] Kolibri sparse attention + o_proj fused on GPU\n"
             if mode == "hybrid":
                 result += "Kolibri experimental prefill: batched CPU experts\n"
             if env.get("COLI_TIMERS") == "1" and self.include_timers:
@@ -164,6 +167,17 @@ class BenchmarkTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"COLI_KOLIBRI_GPU_ROUTE": "1"}):
             output = self.run_main("--repeats", "1")
         self.assertIn("gpu run 1:", output)
+
+    def test_requested_gpu_attention_projection_fusion_runs(self):
+        with mock.patch.dict(os.environ, {"COLI_KOLIBRI_GPU_FUSE_O": "1"}):
+            output = self.run_main("--repeats", "1")
+        self.assertIn("gpu run 1:", output)
+
+    def test_requested_gpu_attention_projection_fusion_must_activate(self):
+        self.include_fuse_o = False
+        with mock.patch.dict(os.environ, {"COLI_KOLIBRI_GPU_FUSE_O": "1"}), \
+             self.assertRaisesRegex(RuntimeError, "requested GPU attention/o_proj fusion did not activate"):
+            self.run_main("--repeats", "1")
 
     def test_missing_requested_profile_fails(self):
         self.include_timers = False

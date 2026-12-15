@@ -7049,7 +7049,8 @@ static int32_t *kolibri1_sparse_positions(Model *m, int layer, const float *quer
 }
 
 static int kolibri1_cuda_attention(Model *m, int source, const float *query,
-                                   int S, int pos_base, float *ctx) {
+                                   int S, int pos_base, float *ctx,
+                                   ColiCudaTensor *o_proj, float *projected_out) {
     if (!kolibri1_gpu_available()) return 0;
     const int timed = tm_on(), phase = S == 1 ? 0 : 1;
     const int H = m->c.q_heads, KV = m->c.kv_heads, hd = m->c.head_dim;
@@ -7062,15 +7063,30 @@ static int kolibri1_cuda_attention(Model *m, int source, const float *query,
         S == 1 && !mr && m->kolibri_sparse_count[0] <= INT_MAX) {
         ColiCudaKolibriProfile profile = {0};
         const double start = timed ? tm_now() : 0;
-        int ok = kolibri1_gpu_attention_cached(m, source, ctx, query, m->K[source], m->V[source],
-                    m->kolibri_sparse_pos, (int)m->kolibri_sparse_count[0], pos_base,
-                    cache_rows, m->c.k_head_dim, H, KV, hd, kv16,
+        int fused = o_proj && projected_out &&
+            kolibri1_gpu_attention_project_cached(m, source, o_proj, m->c.hidden,
+                    projected_out, query,
+                    m->K[source], m->V[source], m->kolibri_sparse_pos,
+                    (int)m->kolibri_sparse_count[0], pos_base, cache_rows,
+                    m->c.k_head_dim, H, KV, hd, kv16,
+                    1.0f / sqrtf((float)hd), timed ? &profile : NULL);
+        int ok = fused || kolibri1_gpu_attention_cached(m, source, ctx, query,
+                    m->K[source], m->V[source], m->kolibri_sparse_pos,
+                    (int)m->kolibri_sparse_count[0], pos_base, cache_rows,
+                    m->c.k_head_dim, H, KV, hd, kv16,
                     1.0f / sqrtf((float)hd), timed ? &profile : NULL);
         if (ok) {
             static int noted;
             if (!noted) {
                 fprintf(stderr, "[CUDA] Kolibri decode uses experimental GPU KV mirror\n");
                 noted = 1;
+            }
+            if (fused) {
+                static int projection_noted;
+                if (!projection_noted) {
+                    fprintf(stderr, "[CUDA] Kolibri sparse attention + o_proj fused on GPU\n");
+                    projection_noted = 1;
+                }
             }
             if (timed) {
                 g_attn_gpu_call[phase] += tm_now() - start;
@@ -7083,7 +7099,7 @@ static int kolibri1_cuda_attention(Model *m, int source, const float *query,
                     g_attn_gpu_profiled[phase]++;
                 }
             }
-            return 1;
+            return fused ? 2 : 1;
         }
         fprintf(stderr, "[CUDA] Kolibri GPU KV mirror unavailable; using packed attention\n");
         m->kolibri_gpu_cache_failed = 1;
@@ -7271,8 +7287,26 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
         sparse_pos = kolibri1_sparse_positions(m, layer, query, S, pos_base);
     if (timed) tm_attn_next(S, AT_ROUTE, &attn_start);
     int sparse_cuda = 0;
+    ColiCudaTensor *o_proj = NULL;
+    const char *fuse_o = getenv("COLI_KOLIBRI_GPU_FUSE_O");
+    const int fuse_o_eligible = sparse_pos && fuse_o && !strcmp(fuse_o, "1") &&
+        S == 1 && !mr && !ring && !gate_dim && !c->muse && !c->lfm3 && !l->ag.O &&
+        l->qth_o > 0;
+    if (fuse_o_eligible) {
+        int o_device = -1;
+        o_proj = qt_dense_tensor(l->qth_o - 1, &o_device);
+        if (o_device != qt_primary_device()) o_proj = NULL;
+    }
     if (sparse_pos)
-        sparse_cuda = kolibri1_cuda_attention(m, q36_kv_source(c, layer), query, S, pos_base, ctx);
+        sparse_cuda = kolibri1_cuda_attention(m, q36_kv_source(c, layer), query,
+                S, pos_base, ctx, o_proj, out);
+    if (fuse_o_eligible && sparse_cuda != 2) {
+        static int fallback_noted;
+        if (!fallback_noted) {
+            fprintf(stderr, "[CUDA] Kolibri attention/o_proj fusion unavailable; using separate projection path\n");
+            fallback_noted = 1;
+        }
+    }
     if (timed) tm_attn_next(S, AT_GPU, &attn_start);
     if (sparse_cuda) {
         static int noted = 0;
@@ -7302,6 +7336,14 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
             int *rp = mr ? mr[s].seq->ring_pos : m->ring_pos;
             if (rp) rp[t % ring] = t;
         }
+    if (sparse_cuda == 2) {
+        if (timed) {
+            tm_attn_next(S, AT_POST, &attn_start);
+            tm_attn_next(S, AT_OUT, &attn_start);
+        }
+        free(q); free(k); free(vv); free(query); free(gate); free(ctx);
+        return;
+    }
     /* Muse Spark: every head's output normalised, and the gate its own projection of the
      * attention's input (attn_gate), H x hd wide like the heads */
     if (c->muse) {
