@@ -156,6 +156,9 @@ typedef struct {
     int *kolibri_counts, *kolibri_indices;
     size_t kolibri_q_cap, kolibri_k_cap, kolibri_v_cap, kolibri_out_cap, kolibri_counts_cap, kolibri_indices_cap;
     size_t kolibri_route_scores_cap;
+    cudaStream_t kolibri_stream;
+    float *kolibri_host_out, *kolibri_host_route_scores;
+    size_t kolibri_host_out_cap, kolibri_host_route_scores_cap;
     uint8_t *qx; float *qscale;
     size_t qx_cap, qscale_cap;
     uint8_t *qx_slot[2]; float *qscale_slot[2];
@@ -2008,6 +2011,11 @@ extern "C" int coli_cuda_init(const int *devices, int count) {
         if(!cuda_ok(cudaStreamCreateWithFlags(&ctx->stream,cudaStreamNonBlocking),"stream creation")){
             coli_cuda_shutdown();return 0;
         }
+        if (cudaStreamCreateWithFlags(&ctx->kolibri_stream, cudaStreamNonBlocking) != cudaSuccess) {
+            ctx->kolibri_stream = nullptr;
+            std::fprintf(stderr, "[CUDA] Kolibri stream unavailable; sharing the backend stream\n");
+            (void)cudaGetLastError();
+        }
 #if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
         {   /* the scratch the kernels take with cudaMallocAsync stays in the device's pool up to 64 MiB:
              * with the default threshold of 0 every synchronization handed it back and the next
@@ -2046,6 +2054,10 @@ extern "C" void coli_cuda_shutdown(void) {
     for (int i = 0; i < g_nctx; i++) {
         DeviceContext *ctx = &g_ctx[i];
         if (!select_ctx(ctx, true)) continue;
+        if (ctx->kolibri_stream) {
+            cudaStreamDestroy(ctx->kolibri_stream);
+            ctx->kolibri_stream = nullptr;
+        }
         if (ctx->bdtab) cudaFree(ctx->bdtab);
         if (ctx->mxfp4_weights) cudaFree(ctx->mxfp4_weights);
         if (ctx->mxfp4_scales) cudaFree(ctx->mxfp4_scales);
@@ -2062,6 +2074,8 @@ extern "C" void coli_cuda_shutdown(void) {
         if (ctx->kolibri_counts) cudaFree(ctx->kolibri_counts);
         if (ctx->kolibri_indices) cudaFree(ctx->kolibri_indices);
         if (ctx->kolibri_route_scores) cudaFree(ctx->kolibri_route_scores);
+        if (ctx->kolibri_host_out) cudaFreeHost(ctx->kolibri_host_out);
+        if (ctx->kolibri_host_route_scores) cudaFreeHost(ctx->kolibri_host_route_scores);
         kolibri_release_device(ctx->device);
         if (ctx->gate) cudaFree(ctx->gate);
         if (ctx->up) cudaFree(ctx->up);
@@ -2106,6 +2120,11 @@ extern "C" void coli_cuda_shutdown(void) {
         ctx->kolibri_q_cap = ctx->kolibri_k_cap = ctx->kolibri_v_cap = 0;
         ctx->kolibri_out_cap = ctx->kolibri_counts_cap = ctx->kolibri_indices_cap = 0;
         ctx->kolibri_route_scores_cap = 0;
+        ctx->kolibri_stream = nullptr;
+        ctx->kolibri_host_out = nullptr;
+        ctx->kolibri_host_out_cap = 0;
+        ctx->kolibri_host_route_scores = nullptr;
+        ctx->kolibri_host_route_scores_cap = 0;
         ctx->qx=nullptr; ctx->qscale=nullptr;
         ctx->aq=ctx->al=ctx->ar=ctx->ac=nullptr;
         ctx->host_x=ctx->host_y=ctx->host_kv=nullptr;ctx->stream=nullptr;
@@ -2963,7 +2982,7 @@ static void kolibri_mirror_free(KolibriKvMirror &m) {
 
 static KolibriKvMirror *kolibri_mirror_prepare(const void *owner, int device, int source,
         const void *keys, const void *values, int pos, int cache_rows, int cache_dim,
-        int heads, int kv16) {
+        int heads, int kv16, cudaStream_t stream) {
     size_t i = 0;
     for (; i < g_kolibri_mirrors.size(); ++i)
         if (g_kolibri_mirrors[i].owner == owner && g_kolibri_mirrors[i].device == device &&
@@ -2973,6 +2992,8 @@ static KolibriKvMirror *kolibri_mirror_prepare(const void *owner, int device, in
                                      nullptr, nullptr, nullptr, nullptr, nullptr});
     KolibriKvMirror &m = g_kolibri_mirrors[i];
     if (m.heads != heads || m.dim != cache_dim || m.half != kv16 || m.capacity <= pos) {
+        if (m.keys && !cuda_ok(cudaStreamSynchronize(stream), "Kolibri KV mirror resize synchronize"))
+            return nullptr;
         kolibri_mirror_free(m);
         m.heads = heads; m.dim = cache_dim; m.half = kv16;
         size_t cap = (size_t)pos + 1;
@@ -3004,10 +3025,13 @@ static KolibriKvMirror *kolibri_mirror_prepare(const void *owner, int device, in
         const size_t pitch_src = (size_t)cache_rows * row_bytes;
         const size_t pitch_dst = cap * row_bytes;
         const size_t width = ((size_t)pos + 1) * row_bytes;
-        if (!cuda_ok(cudaMemcpy2D(m.keys, pitch_dst, keys, pitch_src, width, heads,
-                                  cudaMemcpyHostToDevice), "Kolibri KV cache initialization") ||
-            !cuda_ok(cudaMemcpy2D(m.values, pitch_dst, values, pitch_src, width, heads,
-                                  cudaMemcpyHostToDevice), "Kolibri value cache initialization")) {
+        if (!cuda_ok(cudaMemcpy2DAsync(m.keys, pitch_dst, keys, pitch_src, width, heads,
+                                       cudaMemcpyHostToDevice, stream),
+                     "Kolibri KV cache initialization") ||
+            !cuda_ok(cudaMemcpy2DAsync(m.values, pitch_dst, values, pitch_src, width, heads,
+                                       cudaMemcpyHostToDevice, stream),
+                     "Kolibri value cache initialization")) {
+            (void)cuda_ok(cudaStreamSynchronize(stream), "Kolibri cache initialization failure synchronize");
             kolibri_mirror_free(m);
             g_kolibri_mirrors.erase(g_kolibri_mirrors.begin() + i);
             return nullptr;
@@ -3024,7 +3048,7 @@ static KolibriKvMirror *kolibri_mirror_prepare(const void *owner, int device, in
 }
 
 static int kolibri_mirror_sync_row(KolibriKvMirror &m, const void *keys, const void *values,
-                                   int row, int cache_rows) {
+                                   int row, int cache_rows, cudaStream_t stream) {
     const size_t row_bytes = (size_t)m.dim * (m.half ? sizeof(uint16_t) : sizeof(float));
     bool changed = !m.valid[row];
     for (int h = 0; h < m.heads && !changed; ++h) {
@@ -3037,12 +3061,13 @@ static int kolibri_mirror_sync_row(KolibriKvMirror &m, const void *keys, const v
     for (int h = 0; h < m.heads; ++h) {
         const size_t src = ((size_t)h * cache_rows + row) * row_bytes;
         const size_t dst = ((size_t)h * m.capacity + row) * row_bytes;
-        if (!cuda_ok(cudaMemcpy((unsigned char *)m.keys + dst,
-                                (const unsigned char *)keys + src, row_bytes,
-                                cudaMemcpyHostToDevice), "Kolibri KV key update") ||
-            !cuda_ok(cudaMemcpy((unsigned char *)m.values + dst,
-                                (const unsigned char *)values + src, row_bytes,
-                                cudaMemcpyHostToDevice), "Kolibri KV value update")) return 0;
+        if (!cuda_ok(cudaMemcpyAsync((unsigned char *)m.keys + dst,
+                                     (const unsigned char *)keys + src, row_bytes,
+                                     cudaMemcpyHostToDevice, stream), "Kolibri KV key update") ||
+            !cuda_ok(cudaMemcpyAsync((unsigned char *)m.values + dst,
+                                     (const unsigned char *)values + src, row_bytes,
+                                     cudaMemcpyHostToDevice, stream), "Kolibri KV value update"))
+            return 0;
         std::memcpy(m.host_keys + dst, (const unsigned char *)keys + src, row_bytes);
         std::memcpy(m.host_values + dst, (const unsigned char *)values + src, row_bytes);
     }
@@ -3051,9 +3076,10 @@ static int kolibri_mirror_sync_row(KolibriKvMirror &m, const void *keys, const v
 }
 
 static int kolibri_mirror_sync_route_key_row(KolibriKvMirror &m, const void *keys,
-                                             const void *values, int row, int cache_rows) {
+                                             const void *values, int row, int cache_rows,
+                                             cudaStream_t stream) {
     if (!m.valid[row])
-        return kolibri_mirror_sync_row(m, keys, values, row, cache_rows);
+        return kolibri_mirror_sync_row(m, keys, values, row, cache_rows, stream);
     const size_t row_bytes = (size_t)m.dim * (m.half ? sizeof(uint16_t) : sizeof(float));
     bool changed = false;
     for (int h = 0; h < m.heads && !changed; ++h) {
@@ -3065,9 +3091,10 @@ static int kolibri_mirror_sync_route_key_row(KolibriKvMirror &m, const void *key
     for (int h = 0; h < m.heads; ++h) {
         const size_t src = ((size_t)h * cache_rows + row) * row_bytes;
         const size_t dst = ((size_t)h * m.capacity + row) * row_bytes;
-        if (!cuda_ok(cudaMemcpy((unsigned char *)m.keys + dst,
-                                (const unsigned char *)keys + src, row_bytes,
-                                cudaMemcpyHostToDevice), "Kolibri route key update")) return 0;
+        if (!cuda_ok(cudaMemcpyAsync((unsigned char *)m.keys + dst,
+                                     (const unsigned char *)keys + src, row_bytes,
+                                     cudaMemcpyHostToDevice, stream), "Kolibri route key update"))
+            return 0;
         std::memcpy(m.host_keys + dst, (const unsigned char *)keys + src, row_bytes);
     }
     return 1;
@@ -3088,6 +3115,10 @@ extern "C" void coli_cuda_kolibri_cache_release(const void *owner) {
     for (size_t i = 0; i < g_kolibri_mirrors.size();) {
         KolibriKvMirror &m = g_kolibri_mirrors[i];
         if (m.owner == owner && select_ctx(find_ctx(m.device))) {
+            DeviceContext *ctx = find_ctx(m.device);
+            cudaStream_t stream = ctx->kolibri_stream ? ctx->kolibri_stream : ctx->stream;
+            if (!cuda_ok(cudaStreamSynchronize(stream), "Kolibri cache release synchronize"))
+                return;
             kolibri_mirror_free(m);
             g_kolibri_mirrors.erase(g_kolibri_mirrors.begin() + i);
         } else ++i;
@@ -3104,29 +3135,49 @@ extern "C" int coli_cuda_kolibri_route_scores_cached(int device, const void *own
     std::lock_guard<std::mutex> lock(g_kolibri_mirrors_mutex);
     DeviceContext *ctx = find_ctx(device);
     if (!select_ctx(ctx)) return 0;
+    cudaStream_t stream = ctx->kolibri_stream ? ctx->kolibri_stream : ctx->stream;
     const size_t es = kv16 ? sizeof(uint16_t) : sizeof(float);
     if ((size_t)cache_dim > SIZE_MAX / es ||
         (size_t)cache_rows > SIZE_MAX / ((size_t)cache_dim * es) ||
         (size_t)kv_heads > SIZE_MAX / ((size_t)cache_rows * (size_t)cache_dim * es) ||
         (size_t)route_heads > SIZE_MAX / (size_t)D / sizeof(float)) return 0;
     KolibriKvMirror *mirror = kolibri_mirror_prepare(owner, device, source, keys, values,
-            pos, cache_rows, cache_dim, kv_heads, kv16);
+            pos, cache_rows, cache_dim, kv_heads, kv16, stream);
     if (!mirror) return 0;
     for (int row = 0; row <= pos; ++row)
-        if (!kolibri_mirror_sync_route_key_row(*mirror, keys, values, row, cache_rows)) return 0;
+        if (!kolibri_mirror_sync_route_key_row(*mirror, keys, values, row, cache_rows, stream)) {
+            (void)cuda_ok(cudaStreamSynchronize(stream), "Kolibri route key sync failure synchronize");
+            return 0;
+        }
     const size_t query_bytes = (size_t)route_heads * (size_t)D * sizeof(float);
     const size_t score_bytes = ((size_t)pos + 1) * sizeof(float);
     if (!reserve(&ctx->kolibri_q, &ctx->kolibri_q_cap, query_bytes) ||
-        !reserve(&ctx->kolibri_route_scores, &ctx->kolibri_route_scores_cap, score_bytes))
+        !reserve(&ctx->kolibri_route_scores, &ctx->kolibri_route_scores_cap, score_bytes) ||
+        !reserve_pinned(&ctx->kolibri_host_route_scores,
+                        &ctx->kolibri_host_route_scores_cap, score_bytes)) {
+        (void)cuda_ok(cudaStreamSynchronize(stream), "Kolibri route workspace failure synchronize");
         return 0;
-    if (!cuda_ok(cudaMemcpy(ctx->kolibri_q, q, query_bytes, cudaMemcpyHostToDevice),
-                 "Kolibri route query upload")) return 0;
-    coli_launch(kolibri_route_score_k, (unsigned)pos + 1, 256, 0, 0, ctx->kolibri_q, mirror->keys,
+    }
+    if (!cuda_ok(cudaMemcpyAsync(ctx->kolibri_q, q, query_bytes,
+                                 cudaMemcpyHostToDevice, stream), "Kolibri route query upload")) {
+        (void)cuda_ok(cudaStreamSynchronize(stream), "Kolibri route upload failure synchronize");
+        return 0;
+    }
+    coli_launch(kolibri_route_score_k, (unsigned)pos + 1, 256, 0, stream, ctx->kolibri_q, mirror->keys,
                 ctx->kolibri_route_scores, pos, mirror->capacity, cache_dim,
                 route_heads, D, kv16);
-    if (!cuda_ok(cudaGetLastError(), "Kolibri sparse route score launch") ||
-        !cuda_ok(cudaMemcpy(scores, ctx->kolibri_route_scores, score_bytes,
-                            cudaMemcpyDeviceToHost), "Kolibri route score download")) return 0;
+    if (!cuda_ok(cudaGetLastError(), "Kolibri sparse route score launch")) {
+        (void)cuda_ok(cudaStreamSynchronize(stream), "Kolibri route launch failure synchronize");
+        return 0;
+    }
+    if (!cuda_ok(cudaMemcpyAsync(ctx->kolibri_host_route_scores, ctx->kolibri_route_scores,
+                                 score_bytes, cudaMemcpyDeviceToHost, stream),
+                 "Kolibri route score download")) {
+        (void)cuda_ok(cudaStreamSynchronize(stream), "Kolibri route download failure synchronize");
+        return 0;
+    }
+    if (!cuda_ok(cudaStreamSynchronize(stream), "Kolibri route score synchronize")) return 0;
+    std::memcpy(scores, ctx->kolibri_host_route_scores, score_bytes);
     return 1;
 }
 
@@ -3146,13 +3197,14 @@ extern "C" int coli_cuda_kolibri_attention_cached(int device, const void *owner,
     std::lock_guard<std::mutex> lock(g_kolibri_mirrors_mutex);
     DeviceContext *ctx = find_ctx(device);
     if (!select_ctx(ctx)) return 0;
+    cudaStream_t stream = ctx->kolibri_stream ? ctx->kolibri_stream : ctx->stream;
     const size_t es = kv16 ? sizeof(uint16_t) : sizeof(float);
     if ((size_t)cache_dim > SIZE_MAX / es ||
         (size_t)cache_rows > SIZE_MAX / ((size_t)cache_dim * es) ||
         (size_t)KVH > SIZE_MAX / ((size_t)cache_rows * (size_t)cache_dim * es) ||
         (size_t)H > SIZE_MAX / (size_t)D / sizeof(float)) return 0;
     KolibriKvMirror *mirror = kolibri_mirror_prepare(owner, device, source, keys, values,
-            pos, cache_rows, cache_dim, KVH, kv16);
+            pos, cache_rows, cache_dim, KVH, kv16, stream);
     if (!mirror) return 0;
     if (profile) {
         auto now = Clock::now();
@@ -3160,40 +3212,61 @@ extern "C" int coli_cuda_kolibri_attention_cached(int device, const void *owner,
         start = now;
     }
     for (int j = 0; j < count; ++j) {
-        if (!kolibri_mirror_sync_row(*mirror, keys, values, positions[j], cache_rows))
+        if (!kolibri_mirror_sync_row(*mirror, keys, values, positions[j], cache_rows, stream)) {
+            (void)cuda_ok(cudaStreamSynchronize(stream), "Kolibri KV sync failure synchronize");
             return 0;
+        }
     }
     const size_t qbytes = (size_t)H * D * sizeof(float);
     void *indices = ctx->kolibri_indices, *counts_dev = ctx->kolibri_counts;
     if (!reserve(&ctx->kolibri_q, &ctx->kolibri_q_cap, qbytes) ||
         !reserve(&ctx->kolibri_out, &ctx->kolibri_out_cap, qbytes) ||
+        !reserve_pinned(&ctx->kolibri_host_out, &ctx->kolibri_host_out_cap, qbytes) ||
         !reserve_bytes(&indices, &ctx->kolibri_indices_cap, (size_t)count * sizeof(int)) ||
-        !reserve_bytes(&counts_dev, &ctx->kolibri_counts_cap, sizeof(int))) return 0;
+        !reserve_bytes(&counts_dev, &ctx->kolibri_counts_cap, sizeof(int))) {
+        (void)cuda_ok(cudaStreamSynchronize(stream), "Kolibri attention workspace failure synchronize");
+        return 0;
+    }
     ctx->kolibri_indices = (int *)indices;
     ctx->kolibri_counts = (int *)counts_dev;
-    if (!cuda_ok(cudaMemcpy(ctx->kolibri_q, q, qbytes, cudaMemcpyHostToDevice), "Kolibri query upload") ||
-        !cuda_ok(cudaMemcpy(ctx->kolibri_indices, positions, (size_t)count * sizeof(int), cudaMemcpyHostToDevice), "Kolibri positions upload") ||
-        !cuda_ok(cudaMemcpy(ctx->kolibri_counts, &count, sizeof(int), cudaMemcpyHostToDevice), "Kolibri count upload")) return 0;
+    if (!cuda_ok(cudaMemcpyAsync(ctx->kolibri_q, q, qbytes, cudaMemcpyHostToDevice, stream),
+                 "Kolibri query upload") ||
+        !cuda_ok(cudaMemcpyAsync(ctx->kolibri_indices, positions, (size_t)count * sizeof(int),
+                                 cudaMemcpyHostToDevice, stream), "Kolibri positions upload") ||
+        !cuda_ok(cudaMemcpyAsync(ctx->kolibri_counts, &count, sizeof(int),
+                                 cudaMemcpyHostToDevice, stream), "Kolibri count upload")) {
+        (void)cuda_ok(cudaStreamSynchronize(stream), "Kolibri upload failure synchronize");
+        return 0;
+    }
     if (profile) {
         auto now = Clock::now();
         profile->upload_ms = std::chrono::duration<double, std::milli>(now - start).count();
         start = now;
     }
-    coli_launch(kolibri_sparse_attn_k, dim3(1, (unsigned)H), 256, 0, 0,
+    coli_launch(kolibri_sparse_attn_k, dim3(1, (unsigned)H), 256, 0, stream,
                 ctx->kolibri_q, mirror->keys, mirror->values, ctx->kolibri_counts,
                 ctx->kolibri_out, 1, H, KVH, D, count, scale, ctx->kolibri_indices,
                 mirror->capacity, cache_dim, kv16);
-    if (!cuda_ok(cudaGetLastError(), "Kolibri cached attention launch")) return 0;
+    if (!cuda_ok(cudaGetLastError(), "Kolibri cached attention launch")) {
+        (void)cuda_ok(cudaStreamSynchronize(stream), "Kolibri launch failure synchronize");
+        return 0;
+    }
     if (profile) {
         auto now = Clock::now();
         profile->launch_ms = std::chrono::duration<double, std::milli>(now - start).count();
         start = now;
     }
-    if (!cuda_ok(cudaMemcpy(out, ctx->kolibri_out, qbytes, cudaMemcpyDeviceToHost), "Kolibri context download")) return 0;
+    if (!cuda_ok(cudaMemcpyAsync(ctx->kolibri_host_out, ctx->kolibri_out, qbytes,
+                                cudaMemcpyDeviceToHost, stream), "Kolibri context download")) {
+        (void)cuda_ok(cudaStreamSynchronize(stream), "Kolibri download failure synchronize");
+        return 0;
+    }
+    if (!cuda_ok(cudaStreamSynchronize(stream), "Kolibri attention synchronize")) return 0;
     if (profile) {
         profile->download_wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         profile->available = 1;
     }
+    std::memcpy(out, ctx->kolibri_host_out, qbytes);
     return 1;
 }
 
