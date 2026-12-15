@@ -3050,6 +3050,29 @@ static int kolibri_mirror_sync_row(KolibriKvMirror &m, const void *keys, const v
     return 1;
 }
 
+static int kolibri_mirror_sync_route_key_row(KolibriKvMirror &m, const void *keys,
+                                             const void *values, int row, int cache_rows) {
+    if (!m.valid[row])
+        return kolibri_mirror_sync_row(m, keys, values, row, cache_rows);
+    const size_t row_bytes = (size_t)m.dim * (m.half ? sizeof(uint16_t) : sizeof(float));
+    bool changed = false;
+    for (int h = 0; h < m.heads && !changed; ++h) {
+        const size_t src = ((size_t)h * cache_rows + row) * row_bytes;
+        const size_t dst = ((size_t)h * m.capacity + row) * row_bytes;
+        changed = std::memcmp(m.host_keys + dst, (const unsigned char *)keys + src, row_bytes) != 0;
+    }
+    if (!changed) return 1;
+    for (int h = 0; h < m.heads; ++h) {
+        const size_t src = ((size_t)h * cache_rows + row) * row_bytes;
+        const size_t dst = ((size_t)h * m.capacity + row) * row_bytes;
+        if (!cuda_ok(cudaMemcpy((unsigned char *)m.keys + dst,
+                                (const unsigned char *)keys + src, row_bytes,
+                                cudaMemcpyHostToDevice), "Kolibri route key update")) return 0;
+        std::memcpy(m.host_keys + dst, (const unsigned char *)keys + src, row_bytes);
+    }
+    return 1;
+}
+
 static void kolibri_release_device(int device) {
     std::lock_guard<std::mutex> lock(g_kolibri_mirrors_mutex);
     for (size_t i = 0; i < g_kolibri_mirrors.size();) {
@@ -3090,7 +3113,7 @@ extern "C" int coli_cuda_kolibri_route_scores_cached(int device, const void *own
             pos, cache_rows, cache_dim, kv_heads, kv16);
     if (!mirror) return 0;
     for (int row = 0; row <= pos; ++row)
-        if (!kolibri_mirror_sync_row(*mirror, keys, values, row, cache_rows)) return 0;
+        if (!kolibri_mirror_sync_route_key_row(*mirror, keys, values, row, cache_rows)) return 0;
     const size_t query_bytes = (size_t)route_heads * (size_t)D * sizeof(float);
     const size_t score_bytes = ((size_t)pos + 1) * sizeof(float);
     if (!reserve(&ctx->kolibri_q, &ctx->kolibri_q_cap, query_bytes) ||
