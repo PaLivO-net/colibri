@@ -12697,6 +12697,11 @@ static void tier_src(Model *m, int layer, Slot *e, int expert_is_int4, const uin
     *wu = expert_is_int4 ? e->u4 : (const uint8_t *)e->u;
     *wd = expert_is_int4 ? e->d4 : (const uint8_t *)e->d;
 }
+static void tier_warmstart_report(const int *layers, const int *eids, int n) {
+    int resident = 0;
+    for (int i = 0; i < n; i++) resident += qt_is_resident(layers[i], eids[i]) != 0;
+    fprintf(stderr, "[qtier] warmstart completed: %d/%d planned experts resident in VRAM\n", resident, n);
+}
 static void tier_warmstart(Model *m, int expert_is_int4) {
     /* Plan the set (heat order), then load+stage IN PARALLEL. The
      * load path is thread-safe: expert_get locks the layer cache
@@ -12728,6 +12733,7 @@ static void tier_warmstart(Model *m, int expert_is_int4) {
             free(tmp.gqe); free(tmp.t8);
         }
         qt_fill_wait();
+        tier_warmstart_report(wpl, wpe, wn);
         free(wpl); free(wpe);
         fprintf(stderr, "[qtier] warmstart (parallel): %d experts in VRAM, the RAM cache fills as the CPU's experts are routed -- %.1f s\n",
                 wn, now_s()-t0);
@@ -12781,6 +12787,7 @@ static void tier_warmstart(Model *m, int expert_is_int4) {
         }
     }
     qt_fill_wait();
+    tier_warmstart_report(wpl, wpe, wn);
     /* The chain's host pool takes the residents' RAM copies too when the card holds fewer than every
      * expert: the chain's promotions, the tier's swaps and the KV mirrors' give-back then move
      * experts off the card, and each one that leaves is in the pool already, for a prompt chunk of

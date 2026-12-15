@@ -33,11 +33,12 @@ class BenchmarkTest(unittest.TestCase):
         self.kernel = benchmark.KERNEL_MARKER
         self.include_timers = True
         self.include_mirror = True
+        self.warmstart_report = "[qtier] warmstart completed: 3/3 planned experts resident in VRAM\n"
 
     def run_logged(self, command, env, log):
         if log.name == "import.log":
             snap = self.artifacts / "model"
-            snap.mkdir()
+            snap.mkdir(exist_ok=True)
             (snap / "config.json").write_text(json.dumps({
                 "model_type": "kolibri1", "max_position_embeddings": 8192,
             }))
@@ -52,6 +53,8 @@ class BenchmarkTest(unittest.TestCase):
                            "[qtier] CUDA VRAM expert tier active: 1 device(s)\n"
                            "[qtier] resident 1/100 experts | uploads 4 | miss(CPU) 5 | q_skips 0\n"
                            "[qtier] decode VRAM hit rate: 50.0 % (5 hits, 5 misses after the prefill)\n")
+                if env["QT_NO_WARMSTART"] == "0":
+                    result += self.warmstart_report
                 if env.get("COLI_KOLIBRI_GPU_KV") == "1" and self.include_mirror:
                     result += "[CUDA] Kolibri decode uses experimental GPU KV mirror\n"
             if mode == "hybrid":
@@ -120,6 +123,29 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(output.count("gpu-attempt detail"), 9)
         self.assertEqual(output.count("gpu-call breakdown"), 9)
         self.assertIn("not a complete GPU kernel/transfer profile", output)
+
+    def test_compare_warmstart_interleaves_modes_and_verifies_residency(self):
+        output = self.run_main("--compare-warmstart", "--repeats", "2")
+        self.assertEqual([r[2] for r in self.runs], [
+            "cpu-1.log", "gpu-cold-1.log", "gpu-warm-1.log",
+            "hybrid-cold-1.log", "hybrid-warm-1.log",
+            "gpu-cold-2.log", "gpu-warm-2.log", "hybrid-cold-2.log",
+            "hybrid-warm-2.log", "cpu-2.log"])
+        for _, env, name in self.runs:
+            self.assertEqual(env["QT_NO_WARMSTART"], "0" if "-warm-" in name else "1")
+            self.assertNotIn("HEAT_FILE", env)
+        self.assertIn("gpu-warm: TTFT 2.000s; decode 2.00 tok/s", output)
+        self.assertIn("warmstart experts 3/3", output)
+        self.assertIn("warmstart are excluded from TTFT", output)
+
+    def test_compare_warmstart_rejects_missing_or_incomplete_uploads(self):
+        for report in ("", "[qtier] warmstart completed: 0/0 planned experts resident in VRAM\n",
+                       "[qtier] warmstart completed: 2/3 planned experts resident in VRAM\n"):
+            with self.subTest(report=report):
+                self.warmstart_report = report
+                self.runs.clear()
+                with self.assertRaisesRegex(RuntimeError, "warmstart did not load all planned experts"):
+                    self.run_main("--compare-warmstart", "--repeats", "1")
 
     def test_requested_gpu_kv_mirror_runs(self):
         with mock.patch.dict(os.environ, {"COLI_KOLIBRI_GPU_KV": "1"}):

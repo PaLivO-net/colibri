@@ -121,6 +121,22 @@ Each run starts a fresh process with expert-tier warmstart disabled; model
 loading may still prepopulate caches, and the OS file cache is not cleared, so
 runs need not be equally cold.
 
+To compare preloading experts into VRAM with the default cold expert tier:
+
+```sh
+COLI_KOLIBRI_GPU_KV=1 python3 c/tools/benchmark_kolibri1.py /path/to/model.gguf --backend cuda --compare-warmstart --profile --threads 4 --repeats 3
+```
+
+This runs CPU once and GPU and hybrid both without (`cold`) and with (`warm`)
+expert preloading per repetition, rotating the order. The warmstart uses the
+default layer-spread expert order, not a saved heat history. Each run is a new
+process, so its GPU KV cache starts empty. The benchmark checks that all
+planned experts actually became resident before inference and reports their
+count. Warmstart duration is in each warm log; model loading and warmstart
+are excluded from TTFT and decode throughput. OS cache state can still affect
+the results. Compare medians over repeated runs, including expert hits/misses
+and phase timers; `--profile` itself can affect throughput.
+
 The benchmark disables EOS stopping and speculative decoding to measure the
 same number of tokens in each mode. Generated text can therefore continue
 past the natural end and repeat; this is a performance workload, not an

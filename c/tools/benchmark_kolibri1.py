@@ -24,6 +24,7 @@ DECODE_HITS = re.compile(
     r"\[qtier\] decode VRAM hit rate: [\d.]+ % \((\d+) hits, (\d+) misses after the prefill\)"
 )
 UPLOADS = re.compile(r"\[qtier\] resident \d+/\d+ experts \| uploads (\d+)")
+WARMSTART = re.compile(r"\[qtier\] warmstart completed: (\d+)/(\d+) planned experts resident in VRAM")
 
 
 def parse_result(log, mode, prompt_tokens, requested):
@@ -76,6 +77,8 @@ def main():
     parser.add_argument("--profile", action="store_true",
                         help="report engine phase and GPU-tier wait timers (not a CUDA timeline)")
     parser.add_argument("--threads", type=int, help="fix the OpenMP thread count for all runs")
+    parser.add_argument("--compare-warmstart", action="store_true",
+                        help="compare GPU and hybrid runs with and without preloaded experts")
     args = parser.parse_args()
     if sys.platform != "linux":
         parser.error("Linux or WSL is required")
@@ -131,38 +134,51 @@ def main():
                 "Q36_MAXT": str(max(8192, tokens + args.new_tokens))})
     print(f"\nPrompt: {tokens} tokens; output: {args.new_tokens} tokens; "
           f"repeats: {args.repeats}. EOS stopping and speculative decoding disabled.", flush=True)
-    print("Every run starts a new process with VRAM warmstart disabled; OS file cache may remain warm.", flush=True)
+    if args.compare_warmstart:
+        print("Every run starts a new process; warm runs preload experts in VRAM without heat history. "
+              "OS file cache may remain warm; model loading and warmstart are excluded from TTFT.", flush=True)
+    else:
+        print("Every run starts a new process with VRAM warmstart disabled; OS file cache may remain warm.", flush=True)
     if args.threads is not None:
         print(f"OpenMP threads: {args.threads} per run.", flush=True)
     if args.profile:
         print("Phase timers enabled: host elapsed times, not a complete GPU kernel/transfer profile.", flush=True)
-    results = {mode: [] for mode in ("cpu", "gpu", "hybrid")}
-    modes = list(results)
+    modes = ([("cpu", "cpu", False), ("gpu-cold", "gpu", False),
+              ("gpu-warm", "gpu", True), ("hybrid-cold", "hybrid", False),
+              ("hybrid-warm", "hybrid", True)] if args.compare_warmstart else
+             [(mode, mode, False) for mode in ("cpu", "gpu", "hybrid")])
+    results = {label: [] for label, _, _ in modes}
     for repetition in range(args.repeats):
         order = modes[repetition % len(modes):] + modes[:repetition % len(modes)]
-        for mode in order:
+        for label, mode, warm in order:
             run_env = {**env, "COLI_CUDA": "0" if mode == "cpu" else "1",
-                       "Q36_KOLIBRI_CPU_PREFILL": "1" if mode == "hybrid" else "0"}
-            log_path = work / f"{mode}-{repetition + 1}.log"
+                       "Q36_KOLIBRI_CPU_PREFILL": "1" if mode == "hybrid" else "0",
+                       "QT_NO_WARMSTART": "0" if warm else "1"}
+            log_path = work / f"{label}-{repetition + 1}.log"
             log = run_logged([str(engine), "0", "4", str(prompt)], run_env, log_path)
+            if warm:
+                match = WARMSTART.search(log)
+                if not match or int(match[1]) == 0 or int(match[1]) != int(match[2]):
+                    raise RuntimeError(f"{label}: warmstart did not load all planned experts; see {log_path}")
             if (mode != "cpu" and run_env.get("COLI_KOLIBRI_GPU_KV") == "1"
                     and ("[CUDA] Kolibri decode uses experimental GPU KV mirror" not in log
                          or "[CUDA] Kolibri GPU KV mirror unavailable;" in log)):
                 raise RuntimeError(f"{mode}: requested GPU KV mirror did not activate; see {log_path}")
             result = parse_result(log, mode, tokens, args.new_tokens)
-            results[mode].append(result)
+            results[label].append(result)
             ttft, seconds, count, hits = result
-            print(f"{mode} run {repetition + 1}: TTFT {ttft:.3f}s; "
+            print(f"{label} run {repetition + 1}: TTFT {ttft:.3f}s; "
                   f"decode {count / seconds:.2f} tok/s ({count} tokens in {seconds:.3f}s)"
-                  + (f"; GPU expert hits/misses {hits[0]}/{hits[1]}, uploads {hits[2]}" if hits else ""), flush=True)
+                  + (f"; GPU expert hits/misses {hits[0]}/{hits[1]}, uploads {hits[2]}" if hits else "")
+                  + (f"; warmstart experts {match[1]}/{match[2]}" if warm else ""), flush=True)
             if args.profile:
                 print("\n".join(profile_lines(log, mode)), flush=True)
 
     print("\nMedians (TTFT includes prompt processing; decode excludes the first token):")
-    for mode, runs in results.items():
+    for label, runs in results.items():
         ttft = statistics.median(r[0] for r in runs)
         rate = statistics.median(r[2] / r[1] for r in runs)
-        print(f"{mode}: TTFT {ttft:.3f}s; decode {rate:.2f} tok/s")
+        print(f"{label}: TTFT {ttft:.3f}s; decode {rate:.2f} tok/s")
     print(f"Logs and prompt: {work}", flush=True)
 
 
