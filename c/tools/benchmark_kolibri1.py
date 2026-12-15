@@ -145,6 +145,10 @@ def main():
                        "Q36_KOLIBRI_CPU_PREFILL": "1" if mode == "hybrid" else "0"}
             log_path = work / f"{mode}-{repetition + 1}.log"
             log = run_logged([str(engine), "0", "4", str(prompt)], run_env, log_path)
+            if (mode != "cpu" and run_env.get("COLI_KOLIBRI_GPU_KV") == "1"
+                    and ("[CUDA] Kolibri decode uses experimental GPU KV mirror" not in log
+                         or "[CUDA] Kolibri GPU KV mirror unavailable;" in log)):
+                raise RuntimeError(f"{mode}: requested GPU KV mirror did not activate; see {log_path}")
             result = parse_result(log, mode, tokens, args.new_tokens)
             results[mode].append(result)
             ttft, seconds, count, hits = result

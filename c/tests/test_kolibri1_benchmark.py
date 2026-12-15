@@ -32,6 +32,7 @@ class BenchmarkTest(unittest.TestCase):
         self.runs = []
         self.kernel = benchmark.KERNEL_MARKER
         self.include_timers = True
+        self.include_mirror = True
 
     def run_logged(self, command, env, log):
         if log.name == "import.log":
@@ -51,6 +52,8 @@ class BenchmarkTest(unittest.TestCase):
                            "[qtier] CUDA VRAM expert tier active: 1 device(s)\n"
                            "[qtier] resident 1/100 experts | uploads 4 | miss(CPU) 5 | q_skips 0\n"
                            "[qtier] decode VRAM hit rate: 50.0 % (5 hits, 5 misses after the prefill)\n")
+                if env.get("COLI_KOLIBRI_GPU_KV") == "1" and self.include_mirror:
+                    result += "[CUDA] Kolibri decode uses experimental GPU KV mirror\n"
             if mode == "hybrid":
                 result += "Kolibri experimental prefill: batched CPU experts\n"
             if env.get("COLI_TIMERS") == "1" and self.include_timers:
@@ -117,6 +120,17 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(output.count("gpu-attempt detail"), 9)
         self.assertEqual(output.count("gpu-call breakdown"), 9)
         self.assertIn("not a complete GPU kernel/transfer profile", output)
+
+    def test_requested_gpu_kv_mirror_runs(self):
+        with mock.patch.dict(os.environ, {"COLI_KOLIBRI_GPU_KV": "1"}):
+            output = self.run_main("--repeats", "1")
+        self.assertIn("gpu run 1:", output)
+
+    def test_requested_gpu_kv_mirror_must_activate(self):
+        self.include_mirror = False
+        with mock.patch.dict(os.environ, {"COLI_KOLIBRI_GPU_KV": "1"}), \
+             self.assertRaisesRegex(RuntimeError, "requested GPU KV mirror did not activate"):
+            self.run_main("--repeats", "1")
 
     def test_missing_requested_profile_fails(self):
         self.include_timers = False

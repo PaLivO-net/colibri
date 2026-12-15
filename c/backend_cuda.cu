@@ -56,6 +56,16 @@ struct RaggedKVEntry {
     int length,page_count,K,R;
 };
 
+struct KolibriKvMirror {
+    const void *owner;
+    int device, source, heads, dim, half, capacity;
+    void *keys, *values;
+    unsigned char *host_keys, *host_values, *valid;
+};
+static std::vector<KolibriKvMirror> g_kolibri_mirrors;
+static std::mutex g_kolibri_mirrors_mutex;
+static void kolibri_release_device(int device);
+
 #ifndef COLI_KV_PAGE_TOKENS
 #define COLI_KV_PAGE_TOKENS 64
 #endif
@@ -143,8 +153,8 @@ typedef struct {
      * output mid-flight (silent, output-only corruption, no CUDA error). */
     float *dx, *dy; size_t dx_cap, dy_cap;
     float *kolibri_q, *kolibri_k, *kolibri_v, *kolibri_out;
-    int *kolibri_counts;
-    size_t kolibri_q_cap, kolibri_k_cap, kolibri_v_cap, kolibri_out_cap, kolibri_counts_cap;
+    int *kolibri_counts, *kolibri_indices;
+    size_t kolibri_q_cap, kolibri_k_cap, kolibri_v_cap, kolibri_out_cap, kolibri_counts_cap, kolibri_indices_cap;
     uint8_t *qx; float *qscale;
     size_t qx_cap, qscale_cap;
     uint8_t *qx_slot[2]; float *qscale_slot[2];
@@ -2049,6 +2059,8 @@ extern "C" void coli_cuda_shutdown(void) {
         if (ctx->kolibri_v) cudaFree(ctx->kolibri_v);
         if (ctx->kolibri_out) cudaFree(ctx->kolibri_out);
         if (ctx->kolibri_counts) cudaFree(ctx->kolibri_counts);
+        if (ctx->kolibri_indices) cudaFree(ctx->kolibri_indices);
+        kolibri_release_device(ctx->device);
         if (ctx->gate) cudaFree(ctx->gate);
         if (ctx->up) cudaFree(ctx->up);
         if (ctx->qx) cudaFree(ctx->qx);
@@ -2087,9 +2099,9 @@ extern "C" void coli_cuda_shutdown(void) {
         ctx->x = ctx->y = ctx->gate = ctx->up = nullptr;
         ctx->dx = ctx->dy = nullptr; ctx->dx_cap = ctx->dy_cap = 0;
         ctx->kolibri_q = ctx->kolibri_k = ctx->kolibri_v = ctx->kolibri_out = nullptr;
-        ctx->kolibri_counts = nullptr;
+        ctx->kolibri_counts = ctx->kolibri_indices = nullptr;
         ctx->kolibri_q_cap = ctx->kolibri_k_cap = ctx->kolibri_v_cap = 0;
-        ctx->kolibri_out_cap = ctx->kolibri_counts_cap = 0;
+        ctx->kolibri_out_cap = ctx->kolibri_counts_cap = ctx->kolibri_indices_cap = 0;
         ctx->qx=nullptr; ctx->qscale=nullptr;
         ctx->aq=ctx->al=ctx->ar=ctx->ac=nullptr;
         ctx->host_x=ctx->host_y=ctx->host_kv=nullptr;ctx->stream=nullptr;
@@ -2780,9 +2792,10 @@ extern "C" int coli_cuda_vision_attention(int device, float *out, const float *q
 /* One block per query head and row. The host packs only the selected KV rows,
  * so this kernel performs the sparse softmax without reading the full cache. */
 __global__ static void kolibri_sparse_attn_k(const float *__restrict__ q,
-        const float *__restrict__ k, const float *__restrict__ v,
+        const void *__restrict__ k, const void *__restrict__ v,
         const int *__restrict__ counts, float *__restrict__ out,
-        int S, int H, int KVH, int D, int max_positions, float scale) {
+        int S, int H, int KVH, int D, int max_positions, float scale,
+        const int *__restrict__ positions, int cache_capacity, int cache_dim, int kv16) {
     __shared__ float reduce[256];
     __shared__ float max_score, sum_exp, old_scale, weight;
     const int s = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
@@ -2794,8 +2807,12 @@ __global__ static void kolibri_sparse_attn_k(const float *__restrict__ q,
     __syncthreads();
     const int count = counts[s];
     for (int j = 0; j < count && j < max_positions; ++j) {
-        const size_t base = (((size_t)s * max_positions + j) * KVH + kvh) * D;
-        reduce[d] = d < D ? qr[d] * k[base + d] : 0.0f;
+        const size_t base = positions
+            ? ((size_t)kvh * cache_capacity + positions[j]) * cache_dim
+            : (((size_t)s * max_positions + j) * KVH + kvh) * D;
+        float key = d < D ? (kv16 ? __half2float(((const __half *)k)[base + d])
+                                   : ((const float *)k)[base + d]) : 0.0f;
+        reduce[d] = d < D ? qr[d] * key : 0.0f;
         __syncthreads();
         for (int stride = 128; stride > 0; stride >>= 1) {
             if (d < stride) reduce[d] += reduce[d + stride];
@@ -2815,7 +2832,11 @@ __global__ static void kolibri_sparse_attn_k(const float *__restrict__ q,
             }
         }
         __syncthreads();
-        if (d < D) acc = acc * old_scale + weight * v[base + d];
+        if (d < D) {
+            float value = kv16 ? __half2float(((const __half *)v)[base + d])
+                               : ((const float *)v)[base + d];
+            acc = acc * old_scale + weight * value;
+        }
         __syncthreads();
     }
     if (d < D) out[((size_t)s * H + h) * D + d] = sum_exp > 0.0f ? acc / sum_exp : 0.0f;
@@ -2876,7 +2897,7 @@ extern "C" int coli_cuda_kolibri_attention_profiled(int device, float *out, cons
     const dim3 grid((unsigned)S, (unsigned)H);
     coli_launch(kolibri_sparse_attn_k, grid, 256, 0, 0,
                 ctx->kolibri_q, ctx->kolibri_k, ctx->kolibri_v, ctx->kolibri_counts,
-                ctx->kolibri_out, S, H, KVH, D, max_positions, scale);
+                ctx->kolibri_out, S, H, KVH, D, max_positions, scale, nullptr, 0, 0, 0);
     if (!cuda_ok(cudaGetLastError(), "Kolibri sparse attention launch")) return 0;
     if (profile) {
         auto now = Clock::now();
@@ -2896,6 +2917,173 @@ extern "C" int coli_cuda_kolibri_attention(int device, float *out, const float *
         int S, int H, int KVH, int D, int max_positions, float scale) {
     return coli_cuda_kolibri_attention_profiled(device, out, q, k, v, counts, S, H, KVH, D,
                                                  max_positions, scale, nullptr);
+}
+
+static void kolibri_mirror_free(KolibriKvMirror &m) {
+    if (m.keys) cuda_ok(cudaFree(m.keys), "Kolibri KV key cache free");
+    if (m.values) cuda_ok(cudaFree(m.values), "Kolibri KV value cache free");
+    std::free(m.host_keys); std::free(m.host_values); std::free(m.valid);
+    m.keys = m.values = nullptr;
+    m.host_keys = m.host_values = m.valid = nullptr;
+}
+
+static void kolibri_release_device(int device) {
+    std::lock_guard<std::mutex> lock(g_kolibri_mirrors_mutex);
+    for (size_t i = 0; i < g_kolibri_mirrors.size();) {
+        if (g_kolibri_mirrors[i].device == device) {
+            kolibri_mirror_free(g_kolibri_mirrors[i]);
+            g_kolibri_mirrors.erase(g_kolibri_mirrors.begin() + i);
+        } else ++i;
+    }
+}
+
+extern "C" void coli_cuda_kolibri_cache_release(const void *owner) {
+    std::lock_guard<std::mutex> lock(g_kolibri_mirrors_mutex);
+    for (size_t i = 0; i < g_kolibri_mirrors.size();) {
+        KolibriKvMirror &m = g_kolibri_mirrors[i];
+        if (m.owner == owner && select_ctx(find_ctx(m.device))) {
+            kolibri_mirror_free(m);
+            g_kolibri_mirrors.erase(g_kolibri_mirrors.begin() + i);
+        } else ++i;
+    }
+}
+
+extern "C" int coli_cuda_kolibri_attention_cached(int device, const void *owner, int source,
+        float *out, const float *q, const void *keys, const void *values,
+        const int32_t *positions, int count, int pos, int cache_rows, int cache_dim,
+        int H, int KVH, int D, int kv16, float scale, ColiCudaKolibriProfile *profile) {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point start;
+    if (profile) { *profile = {}; start = Clock::now(); }
+    if (fault_injected() || !owner || !out || !q || !keys || !values || !positions ||
+        source < 0 || count < 1 || pos < 0 || pos >= cache_rows || count > pos + 1 ||
+        H < 1 || KVH < 1 || H % KVH || D < 1 || D > 256 || D % 16 ||
+        cache_dim < D || (kv16 != 0 && kv16 != 1)) return 0;
+    for (int j = 0; j < count; ++j)
+        if (positions[j] < 0 || positions[j] > pos) return 0;
+    std::lock_guard<std::mutex> lock(g_kolibri_mirrors_mutex);
+    DeviceContext *ctx = find_ctx(device);
+    if (!select_ctx(ctx)) return 0;
+    const size_t es = kv16 ? sizeof(uint16_t) : sizeof(float);
+    if ((size_t)cache_dim > SIZE_MAX / es ||
+        (size_t)cache_rows > SIZE_MAX / ((size_t)cache_dim * es) ||
+        (size_t)KVH > SIZE_MAX / ((size_t)cache_rows * (size_t)cache_dim * es) ||
+        (size_t)H > SIZE_MAX / (size_t)D / sizeof(float)) return 0;
+    const size_t row_bytes = (size_t)cache_dim * es;
+    size_t i = 0;
+    for (; i < g_kolibri_mirrors.size(); ++i)
+        if (g_kolibri_mirrors[i].owner == owner && g_kolibri_mirrors[i].device == device &&
+            g_kolibri_mirrors[i].source == source) break;
+    if (i == g_kolibri_mirrors.size()) {
+        g_kolibri_mirrors.push_back({owner, device, source, KVH, cache_dim, kv16, 0,
+                                     nullptr, nullptr, nullptr, nullptr, nullptr});
+    }
+    KolibriKvMirror &m = g_kolibri_mirrors[i];
+    if (m.heads != KVH || m.dim != cache_dim || m.half != kv16 || m.capacity <= pos) {
+        kolibri_mirror_free(m);
+        m.heads = KVH; m.dim = cache_dim; m.half = kv16;
+        size_t cap = (size_t)pos + 1;
+        if (cap <= (size_t)cache_rows - cap / 4) cap += cap / 4;
+        if (cap > (size_t)cache_rows) cap = (size_t)cache_rows;
+        m.capacity = (int)cap;
+        const size_t bytes = cap * (size_t)KVH * row_bytes;
+        size_t free_bytes = 0, total_bytes = 0;
+        if (!cuda_ok(cudaMemGetInfo(&free_bytes, &total_bytes), "Kolibri KV free memory") ||
+            bytes > (free_bytes > (size_t)256 * 1024 * 1024
+                     ? (free_bytes - (size_t)256 * 1024 * 1024) / 2 : 0)) {
+            std::fprintf(stderr, "[CUDA] insufficient free VRAM for Kolibri KV mirror\n");
+            g_kolibri_mirrors.erase(g_kolibri_mirrors.begin() + i);
+            return 0;
+        }
+        m.host_keys = (unsigned char *)std::malloc(bytes);
+        m.host_values = (unsigned char *)std::malloc(bytes);
+        m.valid = (unsigned char *)std::calloc(cap, 1);
+        if (!m.host_keys || !m.host_values || !m.valid ||
+            !cuda_ok(cudaMalloc(&m.keys, bytes), "Kolibri KV key cache allocation") ||
+            !cuda_ok(cudaMalloc(&m.values, bytes), "Kolibri KV value cache allocation")) {
+            std::fprintf(stderr, "[CUDA] cannot allocate Kolibri KV mirror\n");
+            kolibri_mirror_free(m);
+            g_kolibri_mirrors.erase(g_kolibri_mirrors.begin() + i);
+            return 0;
+        }
+        const size_t pitch_src = (size_t)cache_rows * row_bytes;
+        const size_t pitch_dst = cap * row_bytes;
+        const size_t width = ((size_t)pos + 1) * row_bytes;
+        if (!cuda_ok(cudaMemcpy2D(m.keys, pitch_dst, keys, pitch_src, width, KVH, cudaMemcpyHostToDevice), "Kolibri KV cache initialization") ||
+            !cuda_ok(cudaMemcpy2D(m.values, pitch_dst, values, pitch_src, width, KVH, cudaMemcpyHostToDevice), "Kolibri value cache initialization")) {
+            kolibri_mirror_free(m);
+            g_kolibri_mirrors.erase(g_kolibri_mirrors.begin() + i);
+            return 0;
+        }
+        for (int h = 0; h < KVH; ++h) {
+            std::memcpy(m.host_keys + (size_t)h * pitch_dst, (const unsigned char *)keys + (size_t)h * pitch_src, width);
+            std::memcpy(m.host_values + (size_t)h * pitch_dst, (const unsigned char *)values + (size_t)h * pitch_src, width);
+        }
+        std::memset(m.valid, 1, (size_t)pos + 1);
+    }
+    if (profile) {
+        auto now = Clock::now();
+        profile->setup_ms = std::chrono::duration<double, std::milli>(now - start).count();
+        start = now;
+    }
+    for (int j = 0; j < count; ++j) {
+        const int t = positions[j];
+        bool changed = !m.valid[t];
+        for (int h = 0; h < KVH && !changed; ++h) {
+            const size_t src = ((size_t)h * cache_rows + t) * row_bytes;
+            const size_t dst = ((size_t)h * m.capacity + t) * row_bytes;
+            changed = std::memcmp(m.host_keys + dst, (const unsigned char *)keys + src, row_bytes) ||
+                      std::memcmp(m.host_values + dst, (const unsigned char *)values + src, row_bytes);
+        }
+        if (!changed) continue;
+        for (int h = 0; h < KVH; ++h) {
+            const size_t src = ((size_t)h * cache_rows + t) * row_bytes;
+            const size_t dst = ((size_t)h * m.capacity + t) * row_bytes;
+            if (!cuda_ok(cudaMemcpy((unsigned char *)m.keys + dst, (const unsigned char *)keys + src,
+                                    row_bytes, cudaMemcpyHostToDevice), "Kolibri KV key update") ||
+                !cuda_ok(cudaMemcpy((unsigned char *)m.values + dst, (const unsigned char *)values + src,
+                                    row_bytes, cudaMemcpyHostToDevice), "Kolibri KV value update")) {
+                kolibri_mirror_free(m);
+                g_kolibri_mirrors.erase(g_kolibri_mirrors.begin() + i);
+                return 0;
+            }
+            std::memcpy(m.host_keys + dst, (const unsigned char *)keys + src, row_bytes);
+            std::memcpy(m.host_values + dst, (const unsigned char *)values + src, row_bytes);
+        }
+        m.valid[t] = 1;
+    }
+    const size_t qbytes = (size_t)H * D * sizeof(float);
+    void *indices = ctx->kolibri_indices, *counts_dev = ctx->kolibri_counts;
+    if (!reserve(&ctx->kolibri_q, &ctx->kolibri_q_cap, qbytes) ||
+        !reserve(&ctx->kolibri_out, &ctx->kolibri_out_cap, qbytes) ||
+        !reserve_bytes(&indices, &ctx->kolibri_indices_cap, (size_t)count * sizeof(int)) ||
+        !reserve_bytes(&counts_dev, &ctx->kolibri_counts_cap, sizeof(int))) return 0;
+    ctx->kolibri_indices = (int *)indices;
+    ctx->kolibri_counts = (int *)counts_dev;
+    if (!cuda_ok(cudaMemcpy(ctx->kolibri_q, q, qbytes, cudaMemcpyHostToDevice), "Kolibri query upload") ||
+        !cuda_ok(cudaMemcpy(ctx->kolibri_indices, positions, (size_t)count * sizeof(int), cudaMemcpyHostToDevice), "Kolibri positions upload") ||
+        !cuda_ok(cudaMemcpy(ctx->kolibri_counts, &count, sizeof(int), cudaMemcpyHostToDevice), "Kolibri count upload")) return 0;
+    if (profile) {
+        auto now = Clock::now();
+        profile->upload_ms = std::chrono::duration<double, std::milli>(now - start).count();
+        start = now;
+    }
+    coli_launch(kolibri_sparse_attn_k, dim3(1, (unsigned)H), 256, 0, 0,
+                ctx->kolibri_q, m.keys, m.values, ctx->kolibri_counts,
+                ctx->kolibri_out, 1, H, KVH, D, count, scale, ctx->kolibri_indices,
+                m.capacity, cache_dim, kv16);
+    if (!cuda_ok(cudaGetLastError(), "Kolibri cached attention launch")) return 0;
+    if (profile) {
+        auto now = Clock::now();
+        profile->launch_ms = std::chrono::duration<double, std::milli>(now - start).count();
+        start = now;
+    }
+    if (!cuda_ok(cudaMemcpy(out, ctx->kolibri_out, qbytes, cudaMemcpyDeviceToHost), "Kolibri context download")) return 0;
+    if (profile) {
+        profile->download_wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        profile->available = 1;
+    }
+    return 1;
 }
 
 /* ---- gated delta layer on the device (see backend_cuda.h) ---------------- */

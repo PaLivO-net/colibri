@@ -170,6 +170,23 @@ be followed by a CPU fallback. A zero value can mean that a path was not used
 or that it rounded to zero. Small unaccounted overheads mean the detail need
 not add exactly to the overall attention time.
 
+For experimental single-token CUDA/HIP decode, `COLI_KOLIBRI_GPU_KV=1`
+keeps sparse-attention KV rows on the GPU. The CPU cache remains authoritative:
+selected rows are checked and changed rows are uploaded before each call. The
+mirror uses additional host memory and VRAM, and is rebuilt when it grows.
+Prefill and multiplexed rows keep using the packed path. If allocation or the
+backend operation fails, the engine reports it and falls back to packed attention.
+For example:
+
+```sh
+COLI_KOLIBRI_GPU_KV=1 python3 c/tools/benchmark_kolibri1.py /path/to/model.gguf --backend cuda --profile --threads 4 --repeats 1
+```
+
+In the GPU-call breakdown, `setup` includes mirror allocation and initial
+upload; `upload` includes comparing the selected CPU rows as well as copying
+changes. The mirror count reports how many batches used the new path. These
+are host elapsed times, not GPU kernel timings.
+
 `--threads` sets the OpenMP count consistently across runs and disables the
 automatic thread-count probe; omit it to retain the existing environment and
 automatic selection. It does not fix unrelated system load or thread scheduling.

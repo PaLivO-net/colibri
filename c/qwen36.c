@@ -1424,6 +1424,7 @@ typedef struct {
     const size_t *kolibri_sparse_count;
     size_t kolibri_sparse_stride;
     Kolibri1PackWorkspace kolibri_pack;
+    int kolibri_gpu_cache_failed;
 #ifdef QWEN36_METAL_GRAPH
     int metal_graph;                /* the forward runs as the Metal graph */
     struct Qwen36Graph *graph;
@@ -1659,6 +1660,7 @@ enum { AT_QKV, AT_PREPARE, AT_ROUTE, AT_GPU, AT_CPU_WIN, AT_CPU_FULL,
        AT_POST, AT_OUT, AT_COUNT };
 static double g_attn_sub[2][AT_COUNT], g_attn_gpu_pack[2], g_attn_gpu_call[2];
 static unsigned long g_attn_calls[2], g_attn_gpu_batches[2];
+static unsigned long g_attn_gpu_cached[2];
 static ColiCudaKolibriProfile g_attn_gpu_detail[2];
 static unsigned long g_attn_gpu_profiled[2];
 static void tm_attn_next(int S, int part, double *start) {
@@ -1717,6 +1719,9 @@ static void tm_report(void){
             fprintf(stderr,"[timers] attention %s gpu-attempt detail (host %s): pack %.2f | gpu-call %.2f (%lu batches)\n",
                     p ? "prefill" : "decode", p ? "ms" : "ms/token",
                     g_attn_gpu_pack[p]/div, g_attn_gpu_call[p]/div, g_attn_gpu_batches[p]);
+        if (g_attn_gpu_cached[p])
+            fprintf(stderr,"[timers] attention %s GPU KV mirror: %lu/%lu batches\n",
+                    p ? "prefill" : "decode", g_attn_gpu_cached[p], g_attn_gpu_batches[p]);
         if (g_attn_gpu_profiled[p]) {
             ColiCudaKolibriProfile *g = &g_attn_gpu_detail[p];
             fprintf(stderr,"[timers] attention %s gpu-call breakdown (host %s): setup %.2f | upload %.2f | launch %.2f | download+wait %.2f (%lu/%lu batches)\n",
@@ -6976,6 +6981,38 @@ static int kolibri1_cuda_attention(Model *m, int source, const float *query,
     const Q36Row *mr = m->mux_rows;
     const int cache_rows = q36_kv_rows(m, source);
     const int kv16 = q36_kv16();
+    const char *cache_opt = getenv("COLI_KOLIBRI_GPU_KV");
+    if (cache_opt && !strcmp(cache_opt, "1") && !m->kolibri_gpu_cache_failed &&
+        S == 1 && !mr && m->kolibri_sparse_count[0] <= INT_MAX) {
+        ColiCudaKolibriProfile profile = {0};
+        const double start = timed ? tm_now() : 0;
+        int ok = kolibri1_gpu_attention_cached(m, source, ctx, query, m->K[source], m->V[source],
+                    m->kolibri_sparse_pos, (int)m->kolibri_sparse_count[0], pos_base,
+                    cache_rows, m->c.k_head_dim, H, KV, hd, kv16,
+                    1.0f / sqrtf((float)hd), timed ? &profile : NULL);
+        if (ok) {
+            static int noted;
+            if (!noted) {
+                fprintf(stderr, "[CUDA] Kolibri decode uses experimental GPU KV mirror\n");
+                noted = 1;
+            }
+            if (timed) {
+                g_attn_gpu_call[phase] += tm_now() - start;
+                g_attn_gpu_batches[phase]++;
+                g_attn_gpu_cached[phase]++;
+                if (profile.available) {
+                    ColiCudaKolibriProfile *g = &g_attn_gpu_detail[phase];
+                    g->setup_ms += profile.setup_ms; g->upload_ms += profile.upload_ms;
+                    g->launch_ms += profile.launch_ms; g->download_wait_ms += profile.download_wait_ms;
+                    g_attn_gpu_profiled[phase]++;
+                }
+            }
+            return 1;
+        }
+        fprintf(stderr, "[CUDA] Kolibri GPU KV mirror unavailable; using packed attention\n");
+        m->kolibri_gpu_cache_failed = 1;
+        kolibri1_gpu_cache_release(m);
+    }
     for (int base = 0; base < S; base += batch_rows) {
         double pack_start = timed ? tm_now() : 0;
         const int rows = S - base < batch_rows ? S - base : batch_rows;
@@ -13888,6 +13925,7 @@ static void qwen36_segment_model_destroy(Qwen36SegmentEngine *engine) {
         free(cache->slot_by_expert); free(cache->slots);
     }
     free(model->attn_sc);
+    kolibri1_gpu_cache_release(model);
     kolibri1_pack_free(&model->kolibri_pack);
     free(model->attn_sc_grp); model->attn_sc_grp = NULL; model->attn_sc_grp_cap = 0;
     free(model->seen); free(model->is_queued); free(model->is_pinned);

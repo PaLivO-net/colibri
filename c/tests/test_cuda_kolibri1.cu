@@ -31,6 +31,53 @@ static void reference(float *out, const float *q, const float *k, const float *v
     }
 }
 
+static int test_cached(int device, int half) {
+    const int H = 4, KVH = 2, D = 16, R = 12, P = 3;
+    const float vals[] = {0.0f, 0.5f, -1.0f, 2.0f};
+    const uint16_t bits[] = {0, 0x3800, 0xbc00, 0x4000};
+    std::vector<float> q(H * D), fk(KVH * R * D), fv(fk.size()), packed_k(P * KVH * D),
+                       packed_v(packed_k.size()), out(H * D), expected(H * D);
+    std::vector<uint16_t> hk(fk.size()), hv(fk.size());
+    for (size_t i = 0; i < q.size(); ++i) q[i] = std::sin((float)i * .1f);
+    for (size_t i = 0; i < fk.size(); ++i) {
+        fk[i] = vals[i % 4]; fv[i] = vals[(i + 1) % 4];
+        hk[i] = bits[i % 4]; hv[i] = bits[(i + 1) % 4];
+    }
+    int owner = 0;
+    const int positions[][P] = {{0, 2, 4}, {0, 2, 5}, {0, 2, 11}, {0, 2, 4}};
+    const int pos[] = {4, 5, 11, 4};
+    const int32_t count[] = {P};
+    for (int step = 0; step < 4; ++step) {
+        if (step == 1) { fk[2 * D] = 2.0f; hk[2 * D] = 0x4000; }
+        if (step == 3) { fv[(R + 2) * D] = -1.0f; hv[(R + 2) * D] = 0xbc00; }
+        for (int j = 0; j < P; ++j) for (int h = 0; h < KVH; ++h) for (int d = 0; d < D; ++d) {
+            size_t src = ((size_t)h * R + positions[step][j]) * D + d;
+            size_t dst = ((size_t)j * KVH + h) * D + d;
+            packed_k[dst] = fk[src]; packed_v[dst] = fv[src];
+        }
+        reference(expected.data(), q.data(), packed_k.data(), packed_v.data(), count,
+                  1, H, KVH, D, P, 1.0f / std::sqrt((float)D));
+        ColiCudaKolibriProfile profile = {};
+        if (!coli_cuda_kolibri_attention_cached(device, &owner, 0, out.data(), q.data(),
+                half ? (const void *)hk.data() : (const void *)fk.data(),
+                half ? (const void *)hv.data() : (const void *)fv.data(),
+                positions[step], P, pos[step], R, D, H, KVH, D, half,
+                1.0f / std::sqrt((float)D), &profile) || !profile.available) {
+            std::fprintf(stderr, "Kolibri cached attention failed (half=%d step=%d)\n", half, step);
+            coli_cuda_kolibri_cache_release(&owner);
+            return 0;
+        }
+        for (size_t i = 0; i < out.size(); ++i)
+            if (!std::isfinite(out[i]) || std::fabs(out[i] - expected[i]) > 2e-5f) {
+                std::fprintf(stderr, "Kolibri cached attention mismatch (half=%d step=%d index=%zu)\n", half, step, i);
+                coli_cuda_kolibri_cache_release(&owner);
+                return 0;
+            }
+    }
+    coli_cuda_kolibri_cache_release(&owner);
+    return 1;
+}
+
 int main() {
     if (!coli_cuda_kolibri_attention_available()) {
         std::fprintf(stderr, "Kolibri CUDA sparse attention operation unavailable\n");
@@ -88,6 +135,7 @@ int main() {
             return 1;
         }
     }
+    if (!test_cached(device, 0) || !test_cached(device, 1)) return 1;
     coli_cuda_shutdown();
     std::puts("Kolibri CUDA sparse attention: OK");
     return 0;
