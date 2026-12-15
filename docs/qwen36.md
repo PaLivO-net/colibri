@@ -51,11 +51,15 @@ CUDA adapter in `kolibri1_gpu.c`; `qwen36.c` supplies the model-cache adapter.
 The shared CUDA tier exposes only its active device. With a CUDA/HIP build, an
 initialized CUDA tier and a
 backend exporting the new operation, the selected-key GQA attention core can
-run on the GPU; route scoring, block-pool selection and KV gathering remain on
-the CPU. Older backend DLLs and failed/unavailable GPU calls fall back to CPU
-attention. The full CUDA layer chain, Vulkan and Metal sparse attention are
-not implemented, so those dense chains remain disabled for Kolibri rather than
-silently bypassing sparse attention.
+run on the GPU. By default, route scoring, block-pool selection and KV gathering
+remain on the CPU. `COLI_KOLIBRI_GPU_ROUTE=1` experimentally moves the
+single-token non-indexer route-score pass to CUDA/HIP, reading keys from the
+GPU KV mirror; exact top-k selection and indexer block-pool construction remain
+on the CPU. Prefill, multiplexed rows and indexer layers use the existing CPU
+router. Older backends and unavailable GPU route calls fall back to CPU.
+The full CUDA layer chain, Vulkan and Metal sparse attention are not implemented,
+so those dense chains remain disabled for Kolibri rather than silently bypassing
+sparse attention.
 
 For Kolibri text-prompt runs, generation stops at the model's end-of-turn
 token or `N_NEW`, whichever comes first. Set `Q36_STOP_EOS=0` to keep generating
@@ -202,6 +206,19 @@ In the GPU-call breakdown, `setup` includes mirror allocation and initial
 upload; `upload` includes comparing the selected CPU rows as well as copying
 changes. The mirror count reports how many batches used the new path. These
 are host elapsed times, not GPU kernel timings.
+
+To try GPU route scoring with the existing KV mirror and the same benchmark:
+
+```sh
+COLI_KOLIBRI_GPU_KV=1 COLI_KOLIBRI_GPU_ROUTE=1 python3 c/tools/benchmark_kolibri1.py /path/to/model.gguf --backend cuda --profile --threads 4 --repeats 3
+```
+
+The benchmark requires the GPU route marker in every GPU and hybrid run when
+the option is enabled. `sparse-route` includes GPU launch, score download and
+the CPU's exact top-k selection; compare its median against a run with the
+option unset. The GPU scores use the same NVFP4-rounded query and cached K
+values as the CPU route, but floating-point reduction order can differ near a
+top-k tie, so compare generated behavior as well as timings.
 
 `--threads` sets the OpenMP count consistently across runs and disables the
 automatic thread-count probe; omit it to retain the existing environment and

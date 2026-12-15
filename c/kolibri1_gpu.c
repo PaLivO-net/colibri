@@ -66,6 +66,24 @@ int kolibri1_gpu_attention_cached(const void *owner, int source, float *out, con
 #endif
 }
 
+int kolibri1_gpu_route_scores_cached(const void *owner, int source, const float *q,
+                                     const void *keys, const void *values, float *scores,
+                                     int pos, int cache_rows, int cache_dim, int kv_heads,
+                                     int route_heads, int head_dim, int kv16) {
+#ifdef COLI_CUDA
+    int device = qt_primary_device();
+    if (device < 0) return 0;
+    return coli_cuda_kolibri_route_scores_cached(device, owner, source, q, keys, values,
+                                                  scores, pos, cache_rows, cache_dim,
+                                                  kv_heads, route_heads, head_dim, kv16);
+#else
+    (void)owner; (void)source; (void)q; (void)keys; (void)values; (void)scores;
+    (void)pos; (void)cache_rows; (void)cache_dim; (void)kv_heads;
+    (void)route_heads; (void)head_dim; (void)kv16;
+    return 0;
+#endif
+}
+
 void kolibri1_gpu_cache_release(const void *owner) {
 #ifdef COLI_CUDA
     coli_cuda_kolibri_cache_release(owner);

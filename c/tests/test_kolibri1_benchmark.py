@@ -57,6 +57,8 @@ class BenchmarkTest(unittest.TestCase):
                     result += self.warmstart_report
                 if env.get("COLI_KOLIBRI_GPU_KV") == "1" and self.include_mirror:
                     result += "[CUDA] Kolibri decode uses experimental GPU KV mirror\n"
+                if env.get("COLI_KOLIBRI_GPU_ROUTE") == "1":
+                    result += "[CUDA] Kolibri sparse route scoring on GPU; exact top-k remains on CPU\n"
             if mode == "hybrid":
                 result += "Kolibri experimental prefill: batched CPU experts\n"
             if env.get("COLI_TIMERS") == "1" and self.include_timers:
@@ -157,6 +159,11 @@ class BenchmarkTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"COLI_KOLIBRI_GPU_KV": "1"}), \
              self.assertRaisesRegex(RuntimeError, "requested GPU KV mirror did not activate"):
             self.run_main("--repeats", "1")
+
+    def test_requested_gpu_route_scoring_must_activate(self):
+        with mock.patch.dict(os.environ, {"COLI_KOLIBRI_GPU_ROUTE": "1"}):
+            output = self.run_main("--repeats", "1")
+        self.assertIn("gpu run 1:", output)
 
     def test_missing_requested_profile_fails(self):
         self.include_timers = False

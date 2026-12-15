@@ -6922,6 +6922,52 @@ static int kolibri1_read_route_key(void *context, int row, int position,
     return 1;
 }
 
+static int32_t *kolibri1_sparse_positions_gpu_scores(Model *m, int layer,
+        const float *query, int position, const Kolibri1RouteConfig *route,
+        size_t *selected_count, size_t *selected_stride) {
+    const int route_heads = route->query_heads / route->kv_heads;
+    const size_t route_dims = (size_t)route_heads * (size_t)route->head_dim;
+    const size_t rows = (size_t)position + 1;
+    const size_t block_limit = (size_t)route->block_size * (size_t)route->candidate_blocks;
+    const size_t route_cap = (size_t)route->topk < block_limit
+        ? (size_t)route->topk : block_limit;
+    if (route_cap > SIZE_MAX - 136 || rows > SIZE_MAX / sizeof(float) ||
+        route_dims > SIZE_MAX / sizeof(float) || (route_cap + 136) > SIZE_MAX / sizeof(int32_t) ||
+        (size_t)route->topk > SIZE_MAX / sizeof(int32_t)) return NULL;
+    const size_t stride = route_cap + 136;
+    float *route_query = malloc(route_dims * sizeof(*route_query));
+    float *scores = malloc(rows * sizeof(*scores));
+    uint8_t *eligible = calloc(rows, 1);
+    int32_t *chosen = malloc((size_t)route->topk * sizeof(*chosen));
+    int32_t *positions = malloc(stride * sizeof(*positions));
+    if (!route_query || !scores || !eligible || !chosen || !positions) {
+        free(route_query); free(scores); free(eligible); free(chosen); free(positions);
+        return NULL;
+    }
+    memcpy(route_query, query, route_dims * sizeof(*route_query));
+    kolibri1_round_nvfp4(route_query, route_dims);
+    const int cache_rows = q36_kv_rows(m, q36_kv_source(&m->c, layer));
+    const int source = q36_kv_source(&m->c, layer);
+    if (!kolibri1_gpu_route_scores_cached(m, source, route_query,
+            m->K[source], m->V[source], scores, position, cache_rows,
+            m->c.k_head_dim, m->c.kv_heads, route_heads, route->head_dim,
+            q36_kv16())) {
+        free(route_query); free(scores); free(eligible); free(chosen); free(positions);
+        return NULL;
+    }
+    free(route_query);
+
+    const int32_t *pool = route->pool_positions;
+    const size_t pool_count = route->pool_counts[0];
+    kolibri1_candidate_mask(eligible, (size_t)position, (size_t)route->block_size,
+                            pool, pool_count);
+    *selected_count = kolibri1_build_sparse_positions(scores, eligible, (size_t)position,
+            (size_t)route->topk, chosen, positions);
+    free(scores); free(eligible); free(chosen);
+    *selected_stride = stride;
+    return positions;
+}
+
 static int32_t *kolibri1_sparse_positions(Model *m, int layer, const float *query,
                                           int S, int pos_base) {
     Cfg *c = &m->c;
@@ -6957,9 +7003,39 @@ static int32_t *kolibri1_sparse_positions(Model *m, int layer, const float *quer
     int32_t *positions = NULL;
     size_t *counts = NULL;
     size_t stride = 0;
-    const int ok = kolibri1_sparse_route(&route, query, S, query_positions,
-                                         &positions, &counts, &stride,
-                                         error, sizeof(error));
+    const char *gpu_route = getenv("COLI_KOLIBRI_GPU_ROUTE");
+    const int use_gpu_route = gpu_route && !strcmp(gpu_route, "1") &&
+        S == 1 && !mr && !route.is_indexer && route.pool_ready[0] &&
+        query_positions[0] >= 0 && query_positions[0] < (int)rows &&
+        kolibri1_gpu_available();
+    int ok = 0;
+    if (use_gpu_route) {
+        counts = malloc(sizeof(*counts));
+        if (counts) {
+            positions = kolibri1_sparse_positions_gpu_scores(m, layer, query,
+                    query_positions[0], &route, counts, &stride);
+            if (positions) {
+                ok = 1;
+                static int noted;
+                if (!noted) {
+                    fprintf(stderr, "[CUDA] Kolibri sparse route scoring on GPU; exact top-k remains on CPU\n");
+                    noted = 1;
+                }
+            } else {
+                free(counts);
+                counts = NULL;
+                static int fallback_noted;
+                if (!fallback_noted) {
+                    fprintf(stderr, "[CUDA] Kolibri GPU route scoring unavailable; using CPU routing\n");
+                    fallback_noted = 1;
+                }
+            }
+        }
+    }
+    if (!ok)
+        ok = kolibri1_sparse_route(&route, query, S, query_positions,
+                                   &positions, &counts, &stride,
+                                   error, sizeof(error));
     free(query_positions);
     if (!ok) {
         fprintf(stderr, "[kolibri1] sparse routing failed at layer %d: %s\n",

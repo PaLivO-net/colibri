@@ -14,6 +14,10 @@ int kolibri1_gpu_attention_cached(const void *owner, int source, float *out, con
                                   int count, int pos, int cache_rows, int cache_dim,
                                   int heads, int kv_heads, int head_dim, int kv16, float scale,
                                   ColiCudaKolibriProfile *profile);
+int kolibri1_gpu_route_scores_cached(const void *owner, int source, const float *q,
+                                     const void *keys, const void *values, float *scores,
+                                     int pos, int cache_rows, int cache_dim, int kv_heads,
+                                     int route_heads, int head_dim, int kv16);
 void kolibri1_gpu_cache_release(const void *owner);
 
 #endif

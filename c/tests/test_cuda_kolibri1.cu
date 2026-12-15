@@ -1,4 +1,5 @@
 #include "../backend_cuda.h"
+#include "../kolibri1.h"
 
 #include <cmath>
 #include <cstdio>
@@ -78,6 +79,52 @@ static int test_cached(int device, int half) {
     return 1;
 }
 
+static int test_route_scores(int device, int half) {
+    const int H = 2, KVH = 2, D = 16, R = 12, POS = 5;
+    const float vals[] = {0.0f, 0.5f, -1.0f, 2.0f};
+    const uint16_t bits[] = {0, 0x3800, 0xbc00, 0x4000};
+    std::vector<float> q(H * D), fk(KVH * R * D), fv(fk.size()), scores(POS + 1);
+    std::vector<uint16_t> hk(fk.size()), hv(fk.size());
+    for (size_t i = 0; i < q.size(); ++i) q[i] = std::sin((float)i * .13f);
+    for (size_t i = 0; i < fk.size(); ++i) {
+        fk[i] = vals[i % 4]; fv[i] = vals[(i + 1) % 4];
+        hk[i] = bits[i % 4]; hv[i] = bits[(i + 1) % 4];
+    }
+    kolibri1_round_nvfp4(q.data(), q.size());
+    int owner = 0;
+    for (int step = 0; step < 2; ++step) {
+        if (step) {
+            fk[3 * D] = 2.0f;
+            hk[3 * D] = 0x4000;
+        }
+        if (!coli_cuda_kolibri_route_scores_cached(device, &owner, 7, q.data(),
+                half ? (const void *)hk.data() : (const void *)fk.data(),
+                half ? (const void *)hv.data() : (const void *)fv.data(),
+                scores.data(), POS, R, D, KVH, H, D, half)) {
+            std::fprintf(stderr, "Kolibri GPU route scoring failed (half=%d step=%d)\n", half, step);
+            coli_cuda_kolibri_cache_release(&owner);
+            return 0;
+        }
+        for (int t = 0; t <= POS; ++t) {
+            float expected = 0.0f;
+            for (int h = 0; h < H; ++h) {
+                float dot = 0.0f;
+                for (int d = 0; d < D; ++d)
+                    dot = std::fma(q[(size_t)h * D + d], fk[(size_t)t * D + d], dot);
+                expected += std::fmax(dot, 0.0f) / (H * std::sqrt((float)D));
+            }
+            if (!std::isfinite(scores[t]) || std::fabs(scores[t] - expected) > 2e-5f) {
+                std::fprintf(stderr, "Kolibri GPU route score mismatch (half=%d step=%d row=%d)\n",
+                             half, step, t);
+                coli_cuda_kolibri_cache_release(&owner);
+                return 0;
+            }
+        }
+    }
+    coli_cuda_kolibri_cache_release(&owner);
+    return 1;
+}
+
 int main() {
     if (!coli_cuda_kolibri_attention_available()) {
         std::fprintf(stderr, "Kolibri CUDA sparse attention operation unavailable\n");
@@ -135,7 +182,8 @@ int main() {
             return 1;
         }
     }
-    if (!test_cached(device, 0) || !test_cached(device, 1)) return 1;
+    if (!test_cached(device, 0) || !test_cached(device, 1) ||
+        !test_route_scores(device, 0) || !test_route_scores(device, 1)) return 1;
     coli_cuda_shutdown();
     std::puts("Kolibri CUDA sparse attention: OK");
     return 0;
