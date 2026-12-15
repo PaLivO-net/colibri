@@ -55,7 +55,9 @@ run on the GPU. By default, route scoring, block-pool selection and KV gathering
 remain on the CPU. `COLI_KOLIBRI_GPU_ROUTE=1` experimentally moves the
 single-token non-indexer route-score pass to CUDA/HIP, reading keys from the
 GPU KV mirror; exact top-k selection and indexer block-pool construction remain
-on the CPU. Prefill, multiplexed rows and indexer layers use the existing CPU
+on the CPU. Before scoring, the CPU checks the mirrored KV rows through the
+current position and uploads changed rows; this adds work proportional to the
+context length. Prefill, multiplexed rows and indexer layers use the existing CPU
 router. Older backends and unavailable GPU route calls fall back to CPU.
 The full CUDA layer chain, Vulkan and Metal sparse attention are not implemented,
 so those dense chains remain disabled for Kolibri rather than silently bypassing

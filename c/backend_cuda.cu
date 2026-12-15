@@ -3088,7 +3088,9 @@ extern "C" int coli_cuda_kolibri_route_scores_cached(int device, const void *own
         (size_t)route_heads > SIZE_MAX / (size_t)D / sizeof(float)) return 0;
     KolibriKvMirror *mirror = kolibri_mirror_prepare(owner, device, source, keys, values,
             pos, cache_rows, cache_dim, kv_heads, kv16);
-    if (!mirror || !kolibri_mirror_sync_row(*mirror, keys, values, pos, cache_rows)) return 0;
+    if (!mirror) return 0;
+    for (int row = 0; row <= pos; ++row)
+        if (!kolibri_mirror_sync_row(*mirror, keys, values, row, cache_rows)) return 0;
     const size_t query_bytes = (size_t)route_heads * (size_t)D * sizeof(float);
     const size_t score_bytes = ((size_t)pos + 1) * sizeof(float);
     if (!reserve(&ctx->kolibri_q, &ctx->kolibri_q_cap, query_bytes) ||

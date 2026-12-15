@@ -81,21 +81,32 @@ static int test_cached(int device, int half) {
 
 static int test_route_scores(int device, int half) {
     const int H = 2, KVH = 2, D = 16, R = 12, POS = 5;
+    const int AH = H * KVH, P = 2;
     const float vals[] = {0.0f, 0.5f, -1.0f, 2.0f};
     const uint16_t bits[] = {0, 0x3800, 0xbc00, 0x4000};
-    std::vector<float> q(H * D), fk(KVH * R * D), fv(fk.size()), scores(POS + 1);
+    std::vector<float> q(H * D), fk(KVH * R * D), fv(fk.size()), scores(POS + 1),
+                       aq(AH * D), out(AH * D), expected_attn(AH * D),
+                       packed_k(P * KVH * D), packed_v(packed_k.size());
     std::vector<uint16_t> hk(fk.size()), hv(fk.size());
     for (size_t i = 0; i < q.size(); ++i) q[i] = std::sin((float)i * .13f);
+    for (size_t i = 0; i < aq.size(); ++i) aq[i] = std::cos((float)i * .11f);
     for (size_t i = 0; i < fk.size(); ++i) {
         fk[i] = vals[i % 4]; fv[i] = vals[(i + 1) % 4];
         hk[i] = bits[i % 4]; hv[i] = bits[(i + 1) % 4];
     }
     kolibri1_round_nvfp4(q.data(), q.size());
     int owner = 0;
-    for (int step = 0; step < 2; ++step) {
-        if (step) {
+    const int positions[P] = {3, POS};
+    const int32_t count[] = {P};
+    for (int step = 0; step < 3; ++step) {
+        if (step == 1) {
             fk[3 * D] = 2.0f;
             hk[3 * D] = 0x4000;
+            fv[(R + 3) * D] = -1.0f;
+            hv[(R + 3) * D] = 0xbc00;
+        } else if (step == 2) {
+            fk[POS * D] = -1.0f;
+            hk[POS * D] = 0xbc00;
         }
         if (!coli_cuda_kolibri_route_scores_cached(device, &owner, 7, q.data(),
                 half ? (const void *)hk.data() : (const void *)fk.data(),
@@ -120,6 +131,30 @@ static int test_route_scores(int device, int half) {
                 return 0;
             }
         }
+        for (int j = 0; j < P; ++j) for (int h = 0; h < KVH; ++h) for (int d = 0; d < D; ++d) {
+            size_t src = ((size_t)h * R + positions[j]) * D + d;
+            size_t dst = ((size_t)j * KVH + h) * D + d;
+            packed_k[dst] = fk[src]; packed_v[dst] = fv[src];
+        }
+        const float scale = 1.0f / std::sqrt((float)D);
+        reference(expected_attn.data(), aq.data(), packed_k.data(), packed_v.data(),
+                  count, 1, AH, KVH, D, P, scale);
+        if (!coli_cuda_kolibri_attention_cached(device, &owner, 7, out.data(), aq.data(),
+                half ? (const void *)hk.data() : (const void *)fk.data(),
+                half ? (const void *)hv.data() : (const void *)fv.data(),
+                positions, P, POS, R, D, AH, KVH, D, half, scale, nullptr)) {
+            std::fprintf(stderr, "Kolibri attention after route scoring failed (half=%d step=%d)\n",
+                         half, step);
+            coli_cuda_kolibri_cache_release(&owner);
+            return 0;
+        }
+        for (size_t i = 0; i < out.size(); ++i)
+            if (!std::isfinite(out[i]) || std::fabs(out[i] - expected_attn[i]) > 2e-5f) {
+                std::fprintf(stderr, "Kolibri attention after route mismatch (half=%d step=%d index=%zu)\n",
+                             half, step, i);
+                coli_cuda_kolibri_cache_release(&owner);
+                return 0;
+            }
     }
     coli_cuda_kolibri_cache_release(&owner);
     return 1;
