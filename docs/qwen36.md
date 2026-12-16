@@ -69,6 +69,18 @@ layer chain and Vulkan/Metal sparse attention are not implemented, so those
 paths remain disabled for Kolibri rather than silently bypassing sparse
 attention.
 
+Experimental CUDA expert-tier support covers GGUF Q4_0 gate/up with Q4_1 down,
+as used by `Bienenelfe-1.1-Q4_0.gguf`. Validate the mixed-format expert kernels
+against the CPU reference on the target GPU before benchmarking:
+
+```sh
+make -C c CUDA=1 cuda-kolibri1-q4-check
+```
+
+The test checks decode, grouped experts and prompt rows and requires enabled
+f16 tensor-core tiles; it fails if no CUDA device is available. GPU placement
+remains subject to available VRAM and runtime settings.
+
 For Kolibri text-prompt runs, generation stops at the model's end-of-turn
 token or `N_NEW`, whichever comes first. Set `Q36_STOP_EOS=0` to keep generating
 to the limit, or `Q36_STOP_EOS=1` to enable this behavior for other models.

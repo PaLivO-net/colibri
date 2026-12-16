@@ -3694,7 +3694,9 @@ static int group_moe_ok(const GroupDesc *host, int count, int D, int I) {
     if (!on || count < 1 || D < 32 || I < 32 || D % 32 || I % 32 || D > CC_MOE_DIM_MAX || I > CC_MOE_DIM_MAX) return 0;
     int f = host[0].gf, gs = host[0].ggs, fd = host[0].df;
     if (f >= 100) {   /* a GGUF's blocks: gate and up of one type, down of one, both with an integer step */
-        if (fd < 100 || f >= 143 || fd >= 143 || !bdi_has(f - 100) || !bdi_has(fd - 100)) return 0;
+        if (fd < 100 || f >= 143 || fd >= 143 ||
+            !(bdi_has(f - 100) || f == 102 || f == 103) ||
+            !(bdi_has(fd - 100) || fd == 102 || fd == 103)) return 0;
         for (int c = 0; c < count; c++) if (host[c].gf != f || host[c].uf != f || host[c].df != fd) return 0;
         return 1;
     }
@@ -7535,7 +7537,7 @@ static int moe_bd_dn_launch(const CcExpert *tab, const int *ids, float *hid, con
     coli_launch(moe_bd_dn_k<TD>, dim3(gx, gy), 256, sm, st, tab, ids, hid, *p, lpr, tiles, rw, btab, stg, sslot);
     return 1;
 }
-#define BD_MOE_TYPES(X) X(6) X(7) X(8) X(10) X(11) X(12) X(13) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(40) X(42)
+#define BD_MOE_TYPES(X) X(2) X(3) X(6) X(7) X(8) X(10) X(11) X(12) X(13) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(40) X(42)
 /* 1 = both types have an integer step and the widths whole blocks of them */
 static int moe_bd_ok(const CcMoe *p) {
     int tg = p->fmt - 100, td = (p->fmt_d ? p->fmt_d : p->fmt) - 100;

@@ -1576,6 +1576,12 @@ cuda-chain-check: backend_cuda.o cuda_chain.o
 cuda-kolibri1-check: backend_cuda.o
 	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu tests/test_cuda_kolibri1.cu -o cuda_kolibri1_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
 	./cuda_kolibri1_test$(EXE)
+# Q4_0/Q4_1 routed experts against the CPU reference, including the tier's grouped path.
+.PHONY: cuda-kolibri1-q4-check
+cuda-kolibri1-q4-check: backend_cuda.o
+	$(CC) -O2 -c tests/cuda_bd_ref.c -o tests/cuda_bd_ref.o
+	"$(GPUCC)" $(GPUFLAGS) tests/test_cuda_bd.cu tests/cuda_bd_ref.o -o cuda_bd_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	COLI_KOLIBRI_Q4_TEST=1 ./cuda_bd_test$(EXE)
 # DeepSeek V4.1's layer ops on the CUDA chain (cuda_dsv4c.cuh) against the CPU's references.
 cuda-dsv4c-check: backend_cuda.o cuda_chain.o
 	$(CC) $(filter-out -MMD -MP -fopenmp,$(CFLAGS)) -c tests/cuda_dsv4c_ref.c -o tests/cuda_dsv4c_ref.o

@@ -47,7 +47,8 @@ static void bd_fix(int t, uint8_t *b) {
 #define F16AT(o) do { b[o] = 0x00; b[(o) + 1] = (uint8_t)(0x24 + rnd() % 3); } while (0)
     switch (t) {
     case 12: case 13: F16AT(0); F16AT(2); break;   /* Q4_K, Q5_K */
-    case 3: F16AT(0); F16AT(2); break;             /* Q4_1 */
+    case 2: F16AT(0); b[1] |= (uint8_t)(rnd() & 0x80); break; /* Q4_0 may have a negative scale */
+    case 3: F16AT(0); F16AT(2); b[3] |= (uint8_t)(rnd() & 0x80); break; /* Q4_1 min of either sign */
     /* Q5_1: its min -16 d, as a quantizer sets it for a block about zero (its least weight). A random
      * positive one made every weight of a block positive, and 40 rows of {Q5_1, Q5_1} through the f16
      * tiles came 0.0195 off (0.0121 with the min's sign alone), through hcg's tiles and hcm's alike */
@@ -453,7 +454,9 @@ static void check_moe(int tg, int td, int S, int K, int E, int D, int I) {
         for (int k = 0; k < K; k++) { int e = ids[k]; if (e < 0) continue; gg[cnt] = tt[3 * e]; uu[cnt] = tt[3 * e + 1]; dd[cnt] = tt[3 * e + 2]; rr[cnt++] = 1; }
         float *xr = (float *)malloc((size_t)cnt * D * 4), *yr = (float *)malloc((size_t)cnt * D * 4);
         for (int c = 0; c < cnt; c++) memcpy(xr + (size_t)c * D, x, (size_t)D * 4);
+        uint64_t group_calls = g_group_moe_calls;
         int okg = coli_cuda_expert_group(gg, uu, dd, rr, cnt, yr, xr);
+        if (getenv("COLI_KOLIBRI_Q4_TEST") && g_group_moe_calls == group_calls) okg = 0;
         int8_t *xq = (int8_t *)malloc(16384); float *dxs = (float *)malloc(4096), *h = (float *)malloc((size_t)I * 4); int32_t *xss = (int32_t *)malloc(4096);
         double gw = 0;
         for (int c = 0, k = 0; okg && k < K; k++) {
@@ -787,7 +790,10 @@ static void check_xq_forget(void) {
 
 int main(void) {
     int devs[1] = {0};
-    if (!coli_cuda_init(devs, 1)) { printf("SKIP: no CUDA device\n"); return 0; }
+    if (!coli_cuda_init(devs, 1)) {
+        printf("SKIP: no CUDA device\n");
+        return getenv("COLI_KOLIBRI_Q4_TEST") ? 1 : 0;
+    }
     int bench = getenv("BENCH") && *getenv("BENCH") == '1';
     int optin = 0;
     cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0);
@@ -799,6 +805,22 @@ int main(void) {
     free(tab);
     const int types[] = {8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 42, 2, 3, 6, 7, 34, 35, 39, 40, 41, 1, 30};
     const int shapes[][2] = {{2048, 300}, {4096, 70}, {768, 1000}, {12288, 40}, {2816, 33}};
+    if (getenv("COLI_KOLIBRI_Q4_TEST")) {
+        const char *tiles = getenv("COLI_CUDA_BD_TILES");
+        if (!hcg_ok(find_ctx(0)) || (tiles && *tiles == '0')) {
+            printf("FAIL: Q4 prompt test requires enabled f16 tensor-core tiles\n");
+            cudaFree(g_tab);
+            return 1;
+        }
+        for (int S : {1, 3, 40}) {
+            check_moe(2, 3, S, 2, 4, 256, 128);
+            check_moe(3, 2, S, 2, 4, 256, 128);
+        }
+        cudaFree(g_tab);
+        if (fails) printf("Kolibri Q4 CUDA experts: FAILED (%d)\n", fails);
+        else printf("Kolibri Q4 CUDA experts: OK\n");
+        return fails != 0;
+    }
     /* BENCH_MOE="tg:td:S,...": a prompt chunk's routed experts of Qwen3.8's shape (10 of 512 a row,
      * 2560 x 640) through the f16 tiles, timed */
     if (getenv("BENCH_MOE")) {
@@ -841,6 +863,10 @@ int main(void) {
         check_moe(pairs[i][0], pairs[i][1], 1, 8, 16, 2048, 512);
         check_moe(pairs[i][0], pairs[i][1], 3, 8, 16, 1024, 768);
         check_moe(pairs[i][0], pairs[i][1], 40, 8, 16, 1024, 768);
+    }
+    for (int S : {1, 3, 40}) {
+        check_moe(2, 3, S, 2, 4, 256, 128);
+        check_moe(3, 2, S, 2, 4, 256, 128);
     }
     for (int g : {22, 16, 29}) for (int S : {2, 4}) check_moe(g, 42, S, 10, 24, 2560, 640);   /* Qwen3.8-Flash-Next IQ2_XS's experts, a verify's rows */
     /* Inkling-2-Mini's experts in the frame: UD-Q4_K_XL's NVFP4 with their global scales, its UD-IQ2_XXS layers, Q8_0 */

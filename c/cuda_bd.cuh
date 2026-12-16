@@ -10,7 +10,7 @@
  *     the two differ only in the order of the float sums. Types 6 Q5_0, 7 Q5_1, 8 Q8_0,
  *     10 Q2_K, 11 Q3_K, 12 Q4_K, 13 Q5_K, 14 Q6_K, 16 IQ2_XXS, 17 IQ2_XS, 18 IQ3_XXS,
  *     19 IQ1_S, 20 IQ4_NL, 21 IQ3_S, 22 IQ2_S, 23 IQ4_XS, 29 IQ1_M, 42 Q2_0 (bdi_has); 40 NVFP4 for the
- *     routed experts' GEMVs only (bdi_moe_has).
+ *     routed experts' GEMVs only (bdi_moe_has), as do Q4_0 and Q4_1.
  *   - bdf_decode: shaders/blockdec.glsl's general path, every block type, a 32-weight unit
  *     as int weights with a scale and a min per 16, in floats (the other types: Q4_0, Q4_1,
  *     TQ1_0, TQ2_0, MXFP4, NVFP4, Q1_0).
@@ -55,9 +55,9 @@ __host__ __device__ constexpr bool bdi_has(int t) {
     return t == 6 || t == 7 || t == 8 || t == 10 || t == 11 || t == 12 || t == 13 || t == 14 || t == 16 || t == 17 || t == 18 || t == 19 || t == 20 ||
            t == 21 || t == 22 || t == 23 || t == 29 || t == 42;
 }
-/* bdi_has's types and NVFP4 (40): the routed experts' GEMVs (backend_cuda.cu's moe_bd_*) take its step;
+/* bdi_has's types, Q4_0/Q4_1 and NVFP4 (40): the routed experts' GEMVs take their step;
  * the dense matrices' kernels keep its float form */
-__host__ __device__ constexpr bool bdi_moe_has(int t) { return bdi_has(t) || t == 40; }
+__host__ __device__ constexpr bool bdi_moe_has(int t) { return bdi_has(t) || t == 2 || t == 3 || t == 40; }
 /* the type's tables in shared memory, in words: its grid, ksigns, kvalues */
 __host__ __device__ constexpr int bd_grid_words(int t) { return t == 22 ? 2048 : t == 17 ? 1024 : t == 21 || t == 16 ? 512 : t == 18 ? 256 : 0; }
 __host__ __device__ constexpr int bd_grid_base(int t) {
@@ -410,11 +410,20 @@ __device__ __forceinline__ void bdi_step(const bd_u32 *__restrict__ W, bd_u32 q,
         }
         return;
     }
-    /* the types with one scale a step: the codes' dot (less a sum of x for Q2_0 and Q5_0) times
-     * it, plus Q5_1's min times the sum of x */
-    int sub = 0;   /* the codes' offset: Q2_0's 1, Q5_0's 16 */
-    float mq = 0.f;   /* Q5_1's min */
-    if (T == 6 || T == 7) {   /* Q5_0 / Q5_1 (the step is the block): codes 0..31, four bits in qs (weights j and
+    /* One scale a step: symmetric formats subtract the code offset; affine formats add the min. */
+    int sub = 0;
+    float mq = 0.f;
+    if (T == 2 || T == 3) {
+        bd_u32 base = q * (T == 2 ? 18u : 20u), at = base + (T == 2 ? 2u : 4u);
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            bd_u32 qs = bd_ldu(W, at + 4u * k);
+            w[k] = (int)(qs & 0x0F0F0F0Fu);
+            w[k + 4] = (int)((qs >> 4) & 0x0F0F0F0Fu);
+        }
+        dq = bd_f16at(W, base);
+        if (T == 2) sub = 8; else mq = bd_f16at(W, base + 2u);
+    } else if (T == 6 || T == 7) {   /* Q5_0 / Q5_1 (the step is the block): codes 0..31, four bits in qs (weights j and
                                * 16 + j in byte j), the fifth in qh; Q5_0's weight is code - 16, Q5_1's d * code + m */
         bd_u32 base = q * (T == 6 ? 22u : 24u), at = T == 6 ? 2u : 4u;
         bd_u32 qh = bd_ldu(W, base + at);
@@ -494,10 +503,10 @@ __device__ __forceinline__ void bdi_step(const bd_u32 *__restrict__ W, bd_u32 q,
         int s = 0;
         #pragma unroll
         for (int k = 0; k < 8; k++) s = bd_dp4a(w[k], xw[k], s);
-        if (sub || T == 7) {
+        if (sub || T == 3 || T == 7) {
             const int *xs = X.xs + r * 2 * X.nb; int sx = xs[2u * q] + xs[2u * q + 1u];
             s -= sub * sx;
-            if (T == 7) { acc[r] += X.dx[r * X.nb + q] * (dq * (float)s + mq * (float)sx); continue; }
+            if (T == 3 || T == 7) { acc[r] += X.dx[r * X.nb + q] * (dq * (float)s + mq * (float)sx); continue; }
         }
         if (T == 8 || T == 16 || T == 18 || T == 20 || T == 21 || T == 23) acc[r] = bdi_upd_1(acc[r], X.dx[r * X.nb + q], dq, s);   /* bd_mmg_k's types */
         else acc[r] += X.dx[r * X.nb + q] * dq * (float)s;
