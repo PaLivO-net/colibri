@@ -3199,9 +3199,9 @@ static int kolibri_attention_cached_impl(int device, const void *owner, int sour
     if (fault_injected() || !owner || !out || !q || !keys || !values || !positions ||
         source < 0 || count < 1 || pos < 0 || pos >= cache_rows || count > pos + 1 ||
         H < 1 || KVH < 1 || H % KVH || D < 1 || D > 256 || D % 16 ||
-        cache_dim < D || (kv16 != 0 && kv16 != 1) ||
-        (o_proj && (o_proj->device != device || (int64_t)o_proj->I != (int64_t)H * D ||
-                    o_proj->O < 1 || o_proj->O > INT_MAX / (int)sizeof(float))) return 0;
+        cache_dim < D || (kv16 != 0 && kv16 != 1)) return 0;
+    if (o_proj && (o_proj->device != device || (int64_t)o_proj->I != (int64_t)H * D ||
+                   o_proj->O < 1 || o_proj->O > INT_MAX / (int)sizeof(float))) return 0;
     for (int j = 0; j < count; ++j)
         if (positions[j] < 0 || positions[j] > pos) return 0;
     std::lock_guard<std::mutex> lock(g_kolibri_mirrors_mutex);
